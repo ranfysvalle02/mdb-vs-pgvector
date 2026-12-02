@@ -1,206 +1,192 @@
+"""Recall-matched benchmark: pgvector (HNSW) vs. MongoDB Atlas Vector Search.
+
+ANN engines trade accuracy for speed through a search-effort knob (pgvector's
+hnsw.ef_search, Atlas's numCandidates). The same number means different amounts of work
+in each engine, so this sweeps both knobs and compares throughput at equal recall.
+"""
+
+import argparse
+import platform
+import sys
 import time
-import numpy as np
-import psycopg
-from pgvector.psycopg import register_vector
-from pymongo import MongoClient
-from pymongo.operations import SearchIndexModel
+from contextlib import nullcontext
+from datetime import datetime
+from pathlib import Path
 
-# --- Benchmark Configuration ---
-NUM_DOCS = 20_000
-NUM_QUERIES = 500
-DIMS = 384
-TOP_K = 10
-HNSW_M = 16
-HNSW_EF_CONSTRUCTION = 64
-HNSW_EF_SEARCH = 100
-ATLAS_NUM_CANDIDATES = 100  # Analogous to ef_search
+from bench import report
+from bench.config import EXACT, BenchConfig
+from bench.datasets import load_dataset
+from bench.engines import ENGINES, make_engine
+from bench.runner import LoadGenerator, measure_serial, settle
 
-PG_CONN_STR = "postgresql://bench:benchpassword@localhost:5432/vectordb"
-MONGO_URI = "mongodb://bench:benchpassword@localhost:27017/?directConnection=true"
-
-
-def generate_dataset(n_docs: int, n_queries: int, dims: int):
-    print(f"Generating {n_docs:,} docs & {n_queries:,} queries ({dims}d)...")
-    rng = np.random.default_rng(42)
-    docs = rng.standard_normal((n_docs, dims), dtype=np.float32)
-    docs /= np.linalg.norm(docs, axis=1, keepdims=True)
-
-    queries = rng.standard_normal((n_queries, dims), dtype=np.float32)
-    queries /= np.linalg.norm(queries, axis=1, keepdims=True)
-
-    # Exact cosine similarity ground truth for Recall@K
-    sims = queries @ docs.T
-    ground_truth = np.argsort(-sims, axis=1)[:, :TOP_K]
-    return docs, queries, ground_truth
+ATLAS_MIN_EF_CONSTRUCTION = 100
+DEFAULT_SWEEP = "10,20,40,80,160,320,640,1000,exact"
+QUICK = {
+    "docs": 20_000,
+    "queries": 300,
+    "duration": 3.0,
+    "pg_ef_search": [10, 40, 160, 640, EXACT],
+    "atlas_num_candidates": [10, 40, 160, 640, EXACT],
+}
 
 
-def compute_metrics(latencies_ms: list[float], retrieved: list[list[int]], ground_truth: np.ndarray, total_time: float):
-    recalls = [
-        len(set(ret) & set(gt)) / TOP_K
-        for ret, gt in zip(retrieved, ground_truth)
-    ]
-    return {
-        "qps": len(latencies_ms) / total_time,
-        "p50_ms": float(np.percentile(latencies_ms, 50)),
-        "p95_ms": float(np.percentile(latencies_ms, 95)),
-        "p99_ms": float(np.percentile(latencies_ms, 99)),
-        "recall@10": float(np.mean(recalls)),
+def param_list(value: str) -> list[int | str]:
+    return [EXACT if v.strip() == EXACT else int(v) for v in value.split(",") if v.strip()]
+
+
+def float_list(value: str) -> list[float]:
+    return [float(v) for v in value.split(",") if v.strip()]
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    d = p.add_argument_group("dataset")
+    d.add_argument("--dataset", choices=["clustered", "random", "hdf5"], default="clustered",
+                   help="clustered: embedding-like synthetic (default); random: uniform on the sphere, "
+                        "worst case for ANN; hdf5: an ann-benchmarks file")
+    d.add_argument("--hdf5-path", help="path to an ann-benchmarks .hdf5 file (with --dataset hdf5)")
+    d.add_argument("--docs", type=int, default=100_000)
+    d.add_argument("--queries", type=int, default=1_000)
+    d.add_argument("--dims", type=int, default=384, help="ignored for hdf5 datasets")
+    d.add_argument("--seed", type=int, default=42)
+
+    i = p.add_argument_group("index (applied to both engines)")
+    i.add_argument("-k", type=int, default=10, help="neighbors per query (Recall@k)")
+    i.add_argument("--m", type=int, default=16, help="HNSW max edges per node (pgvector m / Atlas maxEdges)")
+    i.add_argument("--ef-construction", type=int, default=100,
+                   help="HNSW build beam width (pgvector ef_construction / Atlas numEdgeCandidates, min 100)")
+    i.add_argument("--pg-build-workers", type=int, default=3, help="pgvector parallel index build workers")
+
+    s = p.add_argument_group("search sweep")
+    s.add_argument("--engines", default=",".join(ENGINES), help=f"comma-separated subset of {list(ENGINES)}")
+    s.add_argument("--pg-ef-search", type=param_list, default=param_list(DEFAULT_SWEEP),
+                   help="hnsw.ef_search values; 'exact' forces a sequential scan")
+    s.add_argument("--atlas-num-candidates", type=param_list, default=param_list(DEFAULT_SWEEP),
+                   help="numCandidates values; 'exact' uses exact: true (ENN)")
+    s.add_argument("--recall-targets", type=float_list, default=float_list("0.8,0.9,0.95,0.99"))
+    s.add_argument("--warmup", type=int, default=50, help="warmup queries per setting")
+    s.add_argument("--clients", type=int, default=8, help="concurrent client processes for throughput (0 = skip)")
+    s.add_argument("--duration", type=float, default=10.0, help="seconds of concurrent load per setting")
+
+    c = p.add_argument_group("connections / output")
+    c.add_argument("--pg-dsn", default="postgresql://bench:benchpassword@localhost:5432/vectordb")
+    c.add_argument("--mongo-uri", default="mongodb://bench:benchpassword@localhost:27017/?directConnection=true")
+    c.add_argument("--out", type=Path, default=Path("results"), help="directory for JSON results / plots")
+    c.add_argument("--plot", action="store_true", help="also write a recall-vs-QPS PNG (needs matplotlib)")
+    c.add_argument("--quick", action="store_true",
+                   help=f"~1.5 minute smoke run; overrides any of {sorted(QUICK)} left at their defaults")
+
+    args = p.parse_args()
+    if args.quick:
+        for dest, value in QUICK.items():
+            if getattr(args, dest) == p.get_default(dest):
+                setattr(args, dest, value)
+    args.engines = [e.strip() for e in args.engines.split(",") if e.strip()]
+    if unknown := set(args.engines) - set(ENGINES):
+        p.error(f"unknown engines: {sorted(unknown)}")
+    if "atlas" in args.engines and args.ef_construction < ATLAS_MIN_EF_CONSTRUCTION:
+        p.error(f"Atlas requires numEdgeCandidates >= {ATLAS_MIN_EF_CONSTRUCTION}; raise --ef-construction "
+                "so both engines build with the same setting")
+    for flag, params, limit in (("--pg-ef-search", args.pg_ef_search, 1000),
+                                ("--atlas-num-candidates", args.atlas_num_candidates, 10_000)):
+        bad = [v for v in params if v != EXACT and not args.k <= v <= limit]
+        if bad:
+            p.error(f"{flag} values must be between k={args.k} and {limit}: {bad}")
+    return args
+
+
+def step(label: str) -> None:
+    print(f"  {label} ...", end=" ", flush=True)
+
+
+def elapsed(since: datetime) -> str:
+    minutes, seconds = divmod(int((datetime.now() - since).total_seconds()), 60)
+    return f"{minutes}m{seconds:02d}s"
+
+
+def main() -> None:
+    sys.stdout.reconfigure(line_buffering=True)
+    args = parse_args()
+    started = datetime.now()
+
+    print(f"Preparing {args.dataset} dataset: {args.docs:,} docs, {args.queries:,} queries ...")
+    ds = load_dataset(args.dataset, args.docs, args.queries, args.dims, args.k, args.seed, args.hdf5_path)
+    print("  " + ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v:,}" for k, v in ds.stats.items()))
+
+    cfg = BenchConfig(
+        pg_dsn=args.pg_dsn,
+        mongo_uri=args.mongo_uri,
+        dims=ds.dims,
+        k=args.k,
+        hnsw_m=args.m,
+        hnsw_ef_construction=args.ef_construction,
+        pg_build_workers=args.pg_build_workers,
+    )
+    results = {
+        "started_at": started.isoformat(timespec="seconds"),
+        "host": {"platform": platform.platform(), "python": platform.python_version()},
+        "config": {k: v for k, v in vars(args).items() if k not in ("out", "pg_dsn", "mongo_uri")},
+        "dataset": {"name": ds.name, **ds.stats},
+        "engines": {},
     }
 
+    sweeps = {"pgvector": args.pg_ef_search, "atlas": args.atlas_num_candidates}
+    for engine_no, name in enumerate(args.engines, 1):
+        engine = make_engine(name, cfg)
+        try:
+            info = engine.describe()
+            print(f"\n=== [{engine_no}/{len(args.engines)}] {engine.label} {info['version']} "
+                  f"(+{elapsed(started)}) ===")
+            step("ingest")
+            ingest_s = engine.load(ds.docs)
+            print(f"{ingest_s:.2f}s")
+            step("index build")
+            index_s = engine.build_index()
+            print(f"{index_s:.2f}s")
+            for warning in engine.build_warnings:
+                print(f"    {warning}")
 
-def benchmark_pgvector(docs: np.ndarray, queries: np.ndarray, ground_truth: np.ndarray):
-    print("\n--- Benchmarking pgvector ---")
-    with psycopg.connect(PG_CONN_STR, autocommit=True) as conn:
-        conn.execute("CREATE EXTENSION IF NOT EXISTS vector;")
-        register_vector(conn)
+            # One full pass before measuring: fills caches and lets mongot's JVM JIT-compile the hot path.
+            step("warm-up pass")
+            t0 = time.perf_counter()
+            approximate = [p for p in sweeps[name] if p != EXACT]
+            warm = engine.searcher(max(approximate) if approximate else EXACT)
+            for q in ds.queries:
+                warm(q)
+            print(f"{time.perf_counter() - t0:.0f}s")
+            step("settle (results + QPS stable for 15s)")
+            settle_s = settle(engine.searcher(min(approximate) if approximate else EXACT), ds.queries)
+            print(f"{settle_s:.0f}s")
 
-        conn.execute("DROP TABLE IF EXISTS items;")
-        conn.execute(f"CREATE TABLE items (id INT PRIMARY KEY, embedding vector({DIMS}));")
+            points = []
+            settings = sweeps[name]
+            print(f"  sweeping {len(settings)} settings"
+                  + (f", {args.duration:.0f}s of {args.clients}-client load each" if args.clients else ""))
+            load_gen = LoadGenerator(name, cfg, ds.queries, args.clients, args.warmup) if args.clients else nullcontext()
+            print("        " + report.sweep_header(args.clients).replace("\n", "\n        "))
+            with load_gen as load:
+                for i, param in enumerate(settings, 1):
+                    t0 = time.perf_counter()
+                    point = {"param": param, "setting": engine.setting(param)}
+                    point |= measure_serial(engine.searcher(param), ds, args.warmup)
+                    if load:
+                        point |= load.run(param, args.duration)
+                    points.append(point)
+                    print(f"  [{i}/{len(settings)}] {report.sweep_line(point)}   ({time.perf_counter() - t0:.0f}s)")
 
-        # 1. Ingestion (using Postgres COPY for realistic bulk performance)
-        t0 = time.perf_counter()
-        with conn.cursor().copy("COPY items (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
-            copy.set_types(["int4", "vector"])
-            for idx, vec in enumerate(docs):
-                copy.write_row((idx, vec))
-        ingest_time = time.perf_counter() - t0
+            results["engines"][name] = {
+                "label": engine.label, "server": info, "ingest_s": ingest_s, "index_s": index_s, "settle_s": settle_s,
+                "sweep": points,
+            }
+        finally:
+            engine.close()
 
-        # 2. Index Build
-        t0 = time.perf_counter()
-        conn.execute(
-            f"CREATE INDEX ON items USING hnsw (embedding vector_cosine_ops) "
-            f"WITH (m = {HNSW_M}, ef_construction = {HNSW_EF_CONSTRUCTION});"
-        )
-        index_time = time.perf_counter() - t0
-
-        # 3. Search
-        conn.execute(f"SET hnsw.ef_search = {HNSW_EF_SEARCH};")
-        # Warmup
-        for q in queries[:20]:
-            conn.execute("SELECT id FROM items ORDER BY embedding <=> %s LIMIT %s;", (q, TOP_K)).fetchall()
-
-        latencies = []
-        retrieved = []
-        t_start = time.perf_counter()
-        for q in queries:
-            q0 = time.perf_counter()
-            rows = conn.execute(
-                "SELECT id FROM items ORDER BY embedding <=> %s LIMIT %s;",
-                (q, TOP_K),
-            ).fetchall()
-            latencies.append((time.perf_counter() - q0) * 1000)
-            retrieved.append([r[0] for r in rows])
-        total_search_time = time.perf_counter() - t_start
-
-    stats = compute_metrics(latencies, retrieved, ground_truth, total_search_time)
-    stats["ingest_s"] = ingest_time
-    stats["index_s"] = index_time
-    return stats
-
-
-def benchmark_atlas_search(docs: np.ndarray, queries: np.ndarray, ground_truth: np.ndarray):
-    print("\n--- Benchmarking MongoDB Atlas Vector Search (Local) ---")
-    client = MongoClient(MONGO_URI)
-    db = client["vectordb"]
-    col = db["items"]
-    col.drop()
-
-    # 1. Ingestion
-    t0 = time.perf_counter()
-    batch_size = 2_000
-    for i in range(0, len(docs), batch_size):
-        batch = [
-            {"_id": idx, "embedding": docs[idx].tolist()}
-            for idx in range(i, min(i + batch_size, len(docs)))
-        ]
-        col.insert_many(batch, ordered=False)
-    ingest_time = time.perf_counter() - t0
-
-    # 2. Index Build (mongot builds asynchronously; poll until queryable)
-    t0 = time.perf_counter()
-    index_model = SearchIndexModel(
-        definition={
-            "fields": [
-                {
-                    "type": "vector",
-                    "path": "embedding",
-                    "numDimensions": DIMS,
-                    "similarity": "cosine",
-                }
-            ]
-        },
-        name="vector_index",
-        type="vectorSearch",
-    )
-    col.create_search_index(model=index_model)
-
-    while True:
-        indexes = list(col.list_search_indexes("vector_index"))
-        if indexes and indexes[0].get("queryable") is True:
-            break
-        time.sleep(0.5)
-    index_time = time.perf_counter() - t0
-
-    # 3. Search
-    def run_query(q_list):
-        pipeline = [
-            {
-                "$vectorSearch": {
-                    "index": "vector_index",
-                    "path": "embedding",
-                    "queryVector": q_list,
-                    "numCandidates": ATLAS_NUM_CANDIDATES,
-                    "limit": TOP_K,
-                }
-            },
-            {"$project": {"_id": 1}},
-        ]
-        return [doc["_id"] for doc in col.aggregate(pipeline)]
-
-    query_lists = [q.tolist() for q in queries]
-    # Warmup
-    for q in query_lists[:20]:
-        run_query(q)
-
-    latencies = []
-    retrieved = []
-    t_start = time.perf_counter()
-    for q in query_lists:
-        q0 = time.perf_counter()
-        res = run_query(q)
-        latencies.append((time.perf_counter() - q0) * 1000)
-        retrieved.append(res)
-    total_search_time = time.perf_counter() - t_start
-
-    client.close()
-    stats = compute_metrics(latencies, retrieved, ground_truth, total_search_time)
-    stats["ingest_s"] = ingest_time
-    stats["index_s"] = index_time
-    return stats
-
-
-def main():
-    docs, queries, ground_truth = generate_dataset(NUM_DOCS, NUM_QUERIES, DIMS)
-    pg_stats = benchmark_pgvector(docs, queries, ground_truth)
-    atlas_stats = benchmark_atlas_search(docs, queries, ground_truth)
-
-    print("\n" + "=" * 62)
-    print(f"{'Metric':<22} | {'pgvector (HNSW)':<17} | {'Atlas Vector Search':<18}")
-    print("-" * 62)
-    metrics = [
-        ("Ingest Time (s)", "ingest_s", ".2f"),
-        ("Index Build/Sync (s)", "index_s", ".2f"),
-        ("Throughput (QPS)", "qps", ".1f"),
-        ("Latency p50 (ms)", "p50_ms", ".2f"),
-        ("Latency p95 (ms)", "p95_ms", ".2f"),
-        ("Latency p99 (ms)", "p99_ms", ".2f"),
-        ("Recall@10", "recall@10", ".4f"),
-    ]
-    for label, key, fmt in metrics:
-        pg_val = f"{pg_stats[key]:{fmt}}"
-        at_val = f"{atlas_stats[key]:{fmt}}"
-        print(f"{label:<22} | {pg_val:<17} | {at_val:<18}")
-    print("=" * 62)
+    report.print_summary(results, args.recall_targets)
+    stem = args.out / f"{started:%Y%m%d-%H%M%S}-{args.dataset}-{ds.stats['docs']}"
+    report.save_json(results, stem.with_suffix(".json"))
+    if args.plot:
+        report.plot(results, stem.with_suffix(".png"))
+    print(f"Total runtime: {elapsed(started)}")
 
 
 if __name__ == "__main__":

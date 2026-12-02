@@ -1,7 +1,26 @@
+# Both engines get the same CPU/memory budget; override with BENCH_CPUS / BENCH_MEM.
+x-limits: &limits
+  cpus: ${BENCH_CPUS:-4}
+  mem_limit: ${BENCH_MEM:-4g}
+
 services:
   postgres:
     image: pgvector/pgvector:pg17
     container_name: bench_postgres
+    <<: *limits
+    # Parallel HNSW builds allocate all of maintenance_work_mem from /dev/shm (Docker default: 64 MB).
+    shm_size: 2g
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=3GB
+      - -c
+      # The HNSW graph must fit here or the build falls back to a much slower on-disk path.
+      - maintenance_work_mem=1GB
+      - -c
+      - max_parallel_maintenance_workers=3
     ports:
       - "5432:5432"
     environment:
@@ -15,16 +34,18 @@ services:
       retries: 5
 
   mongodb:
+    # mongod + mongot (the Lucene-based search process) in one container.
     image: mongodb/mongodb-atlas-local:latest
     container_name: bench_atlas_local
     hostname: mongodb
+    <<: *limits
     ports:
       - "27017:27017"
     environment:
       MONGODB_INITDB_ROOT_USERNAME: bench
       MONGODB_INITDB_ROOT_PASSWORD: benchpassword
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
       interval: 5s
       timeout: 5s
       retries: 10

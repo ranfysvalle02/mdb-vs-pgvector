@@ -1,0 +1,8 @@
+numpy>=1.26
+psycopg[binary]>=3.1
+pgvector>=0.3
+pymongo>=4.16
+
+# Optional
+h5py>=3.10        # --dataset hdf5 (ann-benchmarks files)
+matplotlib>=3.8   # --plot
