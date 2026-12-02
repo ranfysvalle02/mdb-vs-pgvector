@@ -87,6 +87,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     i.add_argument("--ef-construction", type=int, default=100,
                    help="HNSW build beam (pgvector ef_construction / MongoDB numEdgeCandidates, >= 100)")
     i.add_argument("--pg-build-workers", type=int, default=3)
+    i.add_argument("--pg-iterative-scan", choices=["off", "strict_order", "relaxed_order"], default="relaxed_order",
+                   help="pgvector hnsw.iterative_scan for filtered queries (pgvector's own default is off)")
 
     e = p.add_argument_group("environment")
     e.add_argument("--topology", choices=list(TOPOLOGIES), default="colocated",
@@ -225,7 +227,7 @@ def main(argv=None) -> None:
         mongo_uri=a.mongo_uri or t["mongo_uri"],
         dims=ds.dims, k=a.k, hnsw_m=a.m, hnsw_ef_construction=a.ef_construction,
         pg_build_workers=a.pg_build_workers, payload_bytes=a.payload_bytes,
-        mongot_container=t["mongot_container"],
+        mongot_container=t["mongot_container"], pg_iterative_scan=a.pg_iterative_scan,
     )
     skip = {"out", "pg_dsn", "pg_read_dsn", "mongo_uri", "sweeps", "filtered_efforts"}
     meta = {

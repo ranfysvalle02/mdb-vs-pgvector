@@ -5,7 +5,7 @@ import pytest
 
 from bench import stats
 from bench.datasets import Dataset, Evaluator, Snapshot, exact_ground_truth, payload_text, synthetic_labels
-from bench.runner import settle
+from bench.runner import measure_serial, settle
 from bench.tracks.churn import Corpus, _partition
 
 
@@ -56,6 +56,16 @@ def test_filtered_recall_counts_only_matching_label(snap):
     assert ev.gt.ids[0].tolist() == [10, 12]
     assert ev.recall(0, [10, 12]) == 1.0
     assert ev.recall(0, [10, 11]) == 0.5  # 11 is closer but has label b: a filter violation
+
+
+def test_measure_serial_counts_short_and_empty_results(snap):
+    queries = unit([[1, 0, 0], [0.9, 0.1, 0], [0, 0, 1]])
+    ev = Evaluator(snap, queries, k=2)
+    answers = iter([[10, 11], [10, 10], []])  # full, one distinct id, empty
+    m = measure_serial(lambda q: next(answers), ev, warmup=0)
+    assert m["mean_returned"] == pytest.approx(1.0)
+    assert m["short_share"] == pytest.approx(2 / 3)
+    assert m["empty_share"] == pytest.approx(1 / 3)
 
 
 def test_filtered_ground_truth_needs_k_matches(snap):

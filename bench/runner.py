@@ -36,7 +36,10 @@ def measure_serial(search: Search, evaluator: Evaluator, warmup: int) -> dict:
         latencies.append(time.perf_counter() - t0)
     total = time.perf_counter() - t_start
     lat = latency_summary(latencies)
+    returned = np.array([len(set(r)) for r in retrieved])
     return {"recall": evaluator.mean_recall(retrieved), "serial_qps": len(queries) / total,
+            "mean_returned": float(returned.mean()), "short_share": float((returned < evaluator.k).mean()),
+            "empty_share": float((returned == 0).mean()),
             **{k: v for k, v in lat.items() if k != "count"}}
 
 

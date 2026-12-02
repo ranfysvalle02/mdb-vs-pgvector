@@ -141,6 +141,16 @@ def _filtered_md(res: dict, meta: dict) -> list[str]:
                    " | ".join(_qps(row.get(n)) for n in names) + f" | {_winner(row, names, labels)} | " +
                    " | ".join(f"{row[f'{n}_max_recall']:.4f}" for n in names) +
                    f" | {', '.join(row.get('pgvector_plans', [])) or '-'} |")
+    for n, e in engines.items():
+        out += ["", f"<details><summary>{e['label']} per setting</summary>", "",
+                "| filter | setting | plan | recall | rows returned (mean of k) | queries < k rows | empty | "
+                "p50 ms | QPS |", "|---|---|---|---:|---:|---:|---:|---:|---:|"]
+        for label, pts in e["by_label"].items():
+            for p in pts:
+                out.append(f"| {label} | {p['setting']} | {p['plan']} | {p['recall']:.4f} | "
+                           f"{p.get('mean_returned', float('nan')):.1f} | {p.get('short_share', 0):.0%} | "
+                           f"{p.get('empty_share', 0):.0%} | {p['p50_ms']:.2f} | {p['qps']:,.0f} |")
+        out += ["", "</details>"]
     return out
 
 

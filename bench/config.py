@@ -34,6 +34,7 @@ class BenchConfig:
     pg_build_workers: int
     payload_bytes: int
     mongot_container: str | None = None
+    pg_iterative_scan: str = "relaxed_order"
 
     @property
     def pg_search_dsn(self) -> str:

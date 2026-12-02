@@ -143,6 +143,8 @@ class PgVector(Engine):
 
     def __init__(self, cfg: BenchConfig):
         super().__init__(cfg)
+        if cfg.pg_iterative_scan != "relaxed_order":
+            self.label = f"pgvector (HNSW, iterative_scan={cfg.pg_iterative_scan})"
         self.conn = psycopg.connect(cfg.pg_dsn, autocommit=True)
         self.conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
         register_vector(self.conn)
@@ -152,12 +154,15 @@ class PgVector(Engine):
 
     def describe(self) -> dict:
         q = lambda s: self.conn.execute(s).fetchone()[0]
+        q("SELECT '[1]'::vector")  # loads the extension library, which registers the hnsw.* settings
         return {
             "version": q("SHOW server_version"),
             "pgvector": q("SELECT extversion FROM pg_extension WHERE extname = 'vector'"),
             "shared_buffers": q("SHOW shared_buffers"),
             "maintenance_work_mem": q("SHOW maintenance_work_mem"),
             "search_node": "replica" if self.cfg.pg_read_dsn else "primary",
+            "iterative_scan": self.cfg.pg_iterative_scan,
+            "max_scan_tuples": q("SHOW hnsw.max_scan_tuples"),
         }
 
     def load(self, ids, vectors, labels):
@@ -221,7 +226,9 @@ class PgVector(Engine):
         if label is None:
             conn.execute("SET enable_seqscan = off")
         else:
-            conn.execute("SET hnsw.iterative_scan = relaxed_order")
+            # off (pgvector's default) post-filters a single ef_search-sized candidate list, so
+            # selective filters can return fewer than k rows; the iterative modes keep scanning.
+            conn.execute(f"SET hnsw.iterative_scan = {self.cfg.pg_iterative_scan}")
 
     def plan(self, effort, label=None):
         with _pg_connect(self.cfg.pg_search_dsn) as conn:

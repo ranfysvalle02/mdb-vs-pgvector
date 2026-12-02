@@ -81,6 +81,8 @@ def sweep_line(i: int, n: int, p: dict) -> str:
         line += f" {s['median']:>12,.0f} ({s['min']:>6,.0f}-{s['max']:>6,.0f}) {p['load_p99_ms']:>11.2f}"
     if p["plan"] in ("btree+sort", "seqscan+sort"):
         line += f"  [{p['plan']}]"
+    if p.get("short_share"):
+        line += f"  [{p['short_share']:.0%} of queries < k rows, {p['empty_share']:.0%} empty]"
     return line
 
 
