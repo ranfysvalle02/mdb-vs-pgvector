@@ -1,3 +1,4 @@
+import subprocess
 import time
 from abc import ABC, abstractmethod
 from typing import Callable
@@ -6,12 +7,40 @@ import numpy as np
 import psycopg
 from bson.binary import Binary, BinaryVectorDtype
 from pgvector.psycopg import register_vector
+from psycopg import sql
 from pymongo import MongoClient
+from pymongo.errors import OperationFailure
 from pymongo.operations import SearchIndexModel
 
 from .config import EXACT, BenchConfig
+from .datasets import payload_text
 
 Search = Callable[[np.ndarray], list[int]]
+
+OLTP_ROWS = 100_000
+
+
+class Writer(ABC):
+    @abstractmethod
+    def insert(self, doc_id: int, label: str, vec: np.ndarray) -> None: ...
+
+    @abstractmethod
+    def update(self, doc_id: int, vec: np.ndarray) -> None: ...
+
+    @abstractmethod
+    def delete(self, doc_id: int) -> None: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class OltpClient(ABC):
+    @abstractmethod
+    def transact(self, account_id: int) -> None:
+        """Point read + single-row update: the operational traffic sharing the node."""
+
+    @abstractmethod
+    def close(self) -> None: ...
 
 
 class Engine(ABC):
@@ -27,22 +56,81 @@ class Engine(ABC):
     def describe(self) -> dict: ...
 
     @abstractmethod
-    def load(self, docs: np.ndarray) -> float:
-        """Recreate the collection/table and bulk-insert docs; returns seconds."""
+    def load(self, ids: np.ndarray, vectors: np.ndarray, labels: np.ndarray) -> float:
+        """Recreate the collection/table and bulk-insert docs (with payload); returns seconds."""
 
     @abstractmethod
     def build_index(self) -> float:
-        """Build the ANN index and wait until it is queryable; returns seconds."""
+        """Build the vector index (+ label filter) and wait until it is queryable on the node
+        that serves searches; returns seconds."""
 
     @abstractmethod
-    def searcher(self, param: int | str) -> Search:
-        """Returns a top-k search function configured with the given search-effort parameter."""
+    def searcher(self, effort: int | str, label: str | None = None) -> Search:
+        """Top-k search returning ids (payload is fetched too, for parity) at a given effort."""
 
-    def setting(self, param: int | str) -> str:
-        return EXACT if param == EXACT else f"{self.param_name}={param}"
+    def plan(self, effort: int | str, label: str | None = None) -> str:
+        return self.name
+
+    @abstractmethod
+    def writer(self) -> Writer: ...
+
+    @abstractmethod
+    def stats(self) -> dict: ...
+
+    def maintenance(self) -> dict:
+        """Run the engine's recommended maintenance after heavy churn; returns {step: seconds}."""
+        return {}
+
+    @abstractmethod
+    def oltp_setup(self, rows: int = OLTP_ROWS) -> None: ...
+
+    @abstractmethod
+    def oltp_client(self) -> OltpClient: ...
+
+    def setting(self, effort: int | str) -> str:
+        return EXACT if effort == EXACT else f"{self.param_name}={effort}"
 
     @abstractmethod
     def close(self) -> None: ...
+
+
+# ------------------------------------------------------------------ pgvector
+
+
+def _pg_connect(dsn: str) -> psycopg.Connection:
+    conn = psycopg.connect(dsn, autocommit=True)
+    register_vector(conn)
+    return conn
+
+
+class _PgWriter(Writer):
+    def __init__(self, cfg: BenchConfig):
+        self.conn, self.cfg = _pg_connect(cfg.pg_dsn), cfg
+
+    def insert(self, doc_id, label, vec):
+        self.conn.execute("INSERT INTO items (id, label, embedding, payload) VALUES (%s, %s, %s, %s)",
+                          (doc_id, label, vec, payload_text(doc_id, self.cfg.payload_bytes)), prepare=True)
+
+    def update(self, doc_id, vec):
+        self.conn.execute("UPDATE items SET embedding = %s WHERE id = %s", (vec, doc_id), prepare=True)
+
+    def delete(self, doc_id):
+        self.conn.execute("DELETE FROM items WHERE id = %s", (doc_id,), prepare=True)
+
+    def close(self):
+        self.conn.close()
+
+
+class _PgOltp(OltpClient):
+    def __init__(self, cfg: BenchConfig):
+        self.conn = psycopg.connect(cfg.pg_dsn, autocommit=True)
+
+    def transact(self, account_id):
+        self.conn.execute("SELECT balance, note FROM accounts WHERE id = %s", (account_id,), prepare=True).fetchone()
+        self.conn.execute("UPDATE accounts SET balance = balance + 1 WHERE id = %s", (account_id,), prepare=True)
+
+    def close(self):
+        self.conn.close()
 
 
 class PgVector(Engine):
@@ -50,118 +138,256 @@ class PgVector(Engine):
     label = "pgvector (HNSW)"
     param_name = "ef_search"
     INDEX = "items_embedding_hnsw"
+    LABEL_INDEX = "items_label_idx"
+    REPLICA_TIMEOUT_S = 1_800
 
     def __init__(self, cfg: BenchConfig):
         super().__init__(cfg)
-        self.conn = self._connect()
+        self.conn = psycopg.connect(cfg.pg_dsn, autocommit=True)
+        self.conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        register_vector(self.conn)
         self.notices: list[str] = []
         self.conn.add_notice_handler(lambda d: self.notices.append(d.message_primary))
         self._session: psycopg.Connection | None = None
 
-    def _connect(self) -> psycopg.Connection:
-        conn = psycopg.connect(self.cfg.pg_dsn, autocommit=True)
-        conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-        register_vector(conn)
-        return conn
-
     def describe(self) -> dict:
-        q = lambda sql: self.conn.execute(sql).fetchone()[0]
+        q = lambda s: self.conn.execute(s).fetchone()[0]
         return {
             "version": q("SHOW server_version"),
             "pgvector": q("SELECT extversion FROM pg_extension WHERE extname = 'vector'"),
             "shared_buffers": q("SHOW shared_buffers"),
             "maintenance_work_mem": q("SHOW maintenance_work_mem"),
+            "search_node": "replica" if self.cfg.pg_read_dsn else "primary",
         }
 
-    def load(self, docs: np.ndarray) -> float:
+    def load(self, ids, vectors, labels):
         self.conn.execute("DROP TABLE IF EXISTS items")
-        self.conn.execute(f"CREATE TABLE items (id int PRIMARY KEY, embedding vector({self.cfg.dims}))")
+        self.conn.execute(
+            f"CREATE TABLE items (id bigint PRIMARY KEY, label text NOT NULL, "
+            f"embedding vector({self.cfg.dims}) NOT NULL, payload text NOT NULL)"
+        )
         t0 = time.perf_counter()
         with self.conn.transaction():
-            with self.conn.cursor().copy("COPY items (id, embedding) FROM STDIN WITH (FORMAT BINARY)") as copy:
-                copy.set_types(["int4", "vector"])
-                for i, vec in enumerate(docs):
-                    copy.write_row((i, vec))
+            copy_sql = "COPY items (id, label, embedding, payload) FROM STDIN WITH (FORMAT BINARY)"
+            with self.conn.cursor().copy(copy_sql) as copy:
+                copy.set_types(["int8", "text", "vector", "text"])
+                for doc_id, vec, label in zip(ids.tolist(), vectors, labels):
+                    copy.write_row((doc_id, label, vec, payload_text(doc_id, self.cfg.payload_bytes)))
         elapsed = time.perf_counter() - t0
         self.conn.execute("VACUUM ANALYZE items")
         return elapsed
 
-    def build_index(self) -> float:
+    def _wait_for_replica(self, timeout_s: float | None = None) -> None:
+        if not self.cfg.pg_read_dsn:
+            return
+        lsn = self.conn.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+        deadline = time.perf_counter() + (timeout_s or self.REPLICA_TIMEOUT_S)
+        with psycopg.connect(self.cfg.pg_read_dsn, autocommit=True) as replica:
+            while not replica.execute("SELECT pg_last_wal_replay_lsn() >= %s::pg_lsn", (lsn,)).fetchone()[0]:
+                if time.perf_counter() > deadline:
+                    raise TimeoutError("replica did not catch up")
+                time.sleep(0.05)
+
+    def build_index(self):
         self.conn.execute(f"SET max_parallel_maintenance_workers = {self.cfg.pg_build_workers}")
         self.notices.clear()
         t0 = time.perf_counter()
+        self.conn.execute(f"CREATE INDEX {self.LABEL_INDEX} ON items (label)")
         self.conn.execute(
             f"CREATE INDEX {self.INDEX} ON items USING hnsw (embedding vector_cosine_ops) "
             f"WITH (m = {self.cfg.hnsw_m}, ef_construction = {self.cfg.hnsw_ef_construction})"
         )
+        self.conn.execute("ANALYZE items")
+        self._wait_for_replica()
         elapsed = time.perf_counter() - t0
         self.build_warnings = [f"postgres notice: {n}" for n in self.notices]
         return elapsed
 
-    def searcher(self, param: int | str) -> Search:
+    def _sql(self, label: str | None) -> sql.Composed:
+        k = sql.Literal(self.cfg.k)
+        if label is None:
+            return sql.SQL("SELECT id, payload FROM items ORDER BY embedding <=> %s LIMIT {}").format(k)
+        # relaxed_order iterative scans can return slightly out-of-order rows; the outer sort fixes that.
+        return sql.SQL(
+            "WITH r AS MATERIALIZED (SELECT id, payload, embedding <=> %s AS d FROM items "
+            "WHERE label = {} ORDER BY d LIMIT {}) SELECT id, payload FROM r ORDER BY d + 0"
+        ).format(sql.Literal(label), k)
+
+    def _configure(self, conn: psycopg.Connection, effort, label) -> None:
+        if effort == EXACT:
+            conn.execute("SET enable_indexscan = off")
+            return
+        conn.execute(f"SET hnsw.ef_search = {int(effort)}")
+        if label is None:
+            conn.execute("SET enable_seqscan = off")
+        else:
+            conn.execute("SET hnsw.iterative_scan = relaxed_order")
+
+    def plan(self, effort, label=None):
+        with _pg_connect(self.cfg.pg_search_dsn) as conn:
+            self._configure(conn, effort, label)
+            text = "\n".join(r[0] for r in conn.execute(
+                sql.SQL("EXPLAIN ") + self._sql(label), (np.ones(self.cfg.dims, np.float32),)))
+        if self.INDEX in text:
+            return "hnsw"
+        if self.LABEL_INDEX in text:
+            return "btree+sort"
+        return "seqscan+sort"
+
+    def searcher(self, effort, label=None):
         # Planner settings are baked into cached prepared plans, so each setting gets a fresh session.
         if self._session is not None:
             self._session.close()
-        conn = self._session = self._connect()
-        if param == EXACT:
-            conn.execute("SET enable_indexscan = off")
-        else:
-            conn.execute("SET enable_seqscan = off")
-            conn.execute(f"SET hnsw.ef_search = {int(param)}")
+        conn = self._session = _pg_connect(self.cfg.pg_search_dsn)
+        self._configure(conn, effort, label)
+        if label is None and (self.plan(effort) == "hnsw") == (effort == EXACT):
+            raise RuntimeError(f"unexpected plan for {self.setting(effort)}")
+        query = self._sql(label)
 
-        sql = f"SELECT id FROM items ORDER BY embedding <=> %s LIMIT {self.cfg.k}"
-        plan = "\n".join(r[0] for r in conn.execute(f"EXPLAIN {sql}", (np.ones(self.cfg.dims, np.float32),)))
-        if (self.INDEX in plan) == (param == EXACT):
-            raise RuntimeError(f"unexpected plan for {self.setting(param)}:\n{plan}")
-
-        def search(q: np.ndarray) -> list[int]:
-            return [r[0] for r in conn.execute(sql, (q,), prepare=True).fetchall()]
+        def search(q):
+            return [r[0] for r in conn.execute(query, (q,), prepare=True).fetchall()]
 
         return search
 
-    def close(self) -> None:
+    def writer(self):
+        return _PgWriter(self.cfg)
+
+    def stats(self):
+        row = self.conn.execute(
+            "SELECT pg_relation_size(%s), pg_total_relation_size('items'), n_live_tup, n_dead_tup, "
+            "autovacuum_count FROM pg_stat_user_tables WHERE relname = 'items'", (self.INDEX,)
+        ).fetchone()
+        keys = ("vector_index_bytes", "total_bytes", "live_rows", "dead_rows", "autovacuums")
+        return dict(zip(keys, row)) if row else {}
+
+    def maintenance(self):
+        t0 = time.perf_counter()
+        self.conn.execute("VACUUM items")
+        self._wait_for_replica()
+        return {"vacuum_s": time.perf_counter() - t0}
+
+    def reindex(self) -> float:
+        """pgvector's own advice when VACUUM on a big HNSW index is slow: rebuild it first."""
+        self.conn.execute(f"SET max_parallel_maintenance_workers = {self.cfg.pg_build_workers}")
+        t0 = time.perf_counter()
+        self.conn.execute(f"REINDEX INDEX CONCURRENTLY {self.INDEX}")
+        self._wait_for_replica()
+        return time.perf_counter() - t0
+
+    def oltp_setup(self, rows=OLTP_ROWS):
+        self.conn.execute("DROP TABLE IF EXISTS accounts")
+        self.conn.execute("CREATE TABLE accounts (id int PRIMARY KEY, balance bigint NOT NULL, note text NOT NULL)")
+        self.conn.execute("INSERT INTO accounts SELECT g, 0, repeat('x', 200) FROM generate_series(0, %s) g",
+                          (rows - 1,))
+        self.conn.execute("VACUUM ANALYZE accounts")
+        self._wait_for_replica()
+
+    def oltp_client(self):
+        return _PgOltp(self.cfg)
+
+    def close(self):
         if self._session is not None:
             self._session.close()
         self.conn.close()
 
 
+# ------------------------------------------------------------------ MongoDB
+
+
+def _bin(vec: np.ndarray) -> Binary:
+    return Binary.from_vector(vec, BinaryVectorDtype.FLOAT32)
+
+
+class _MongoWriter(Writer):
+    def __init__(self, cfg: BenchConfig):
+        self.client, self.cfg = MongoClient(cfg.mongo_uri), cfg
+        self.col = self.client["vectordb"]["items"]
+
+    def insert(self, doc_id, label, vec):
+        self.col.insert_one({"_id": doc_id, "label": label, "embedding": _bin(vec),
+                             "payload": payload_text(doc_id, self.cfg.payload_bytes)})
+
+    def update(self, doc_id, vec):
+        self.col.update_one({"_id": doc_id}, {"$set": {"embedding": _bin(vec)}})
+
+    def delete(self, doc_id):
+        self.col.delete_one({"_id": doc_id})
+
+    def close(self):
+        self.client.close()
+
+
+class _MongoOltp(OltpClient):
+    def __init__(self, cfg: BenchConfig):
+        self.client = MongoClient(cfg.mongo_uri)
+        self.col = self.client["vectordb"]["accounts"]
+
+    def transact(self, account_id):
+        self.col.find_one({"_id": account_id}, {"balance": 1, "note": 1})
+        self.col.update_one({"_id": account_id}, {"$inc": {"balance": 1}})
+
+    def close(self):
+        self.client.close()
+
+
 class AtlasVectorSearch(Engine):
     name = "atlas"
-    label = "Atlas Vector Search"
+    label = "MongoDB Vector Search"
     param_name = "numCandidates"
     INDEX = "vector_index"
     BATCH = 1_000
-    INDEX_TIMEOUT_S = 1_800
+    INDEX_TIMEOUT_S = 3_600
 
     def __init__(self, cfg: BenchConfig):
         super().__init__(cfg)
         self.client = MongoClient(cfg.mongo_uri)
-        self.col = self.client["vectordb"]["items"]
+        self.db = self.client["vectordb"]
+        self.col = self.db["items"]
 
-    def describe(self) -> dict:
-        return {"version": self.client.server_info()["version"]}
+    def describe(self):
+        return {"version": self.client.server_info()["version"],
+                "search_node": "separate mongot" if self.cfg.topology == "isolated" else "co-located mongot"}
 
-    def load(self, docs: np.ndarray) -> float:
+    def load(self, ids, vectors, labels):
         self.col.drop()
+        self._wait_index_gone()
         t0 = time.perf_counter()
-        for start in range(0, len(docs), self.BATCH):
+        id_list = ids.tolist()
+        for start in range(0, len(id_list), self.BATCH):
             batch = [
-                {"_id": i, "embedding": Binary.from_vector(docs[i], BinaryVectorDtype.FLOAT32)}
-                for i in range(start, min(start + self.BATCH, len(docs)))
+                {"_id": id_list[i], "label": labels[i], "embedding": _bin(vectors[i]),
+                 "payload": payload_text(id_list[i], self.cfg.payload_bytes)}
+                for i in range(start, min(start + self.BATCH, len(id_list)))
             ]
             self.col.insert_many(batch, ordered=False)
         return time.perf_counter() - t0
 
-    def build_index(self) -> float:
-        field = {
-            "type": "vector",
-            "path": "embedding",
-            "numDimensions": self.cfg.dims,
-            "similarity": "cosine",
-            "hnswOptions": {"maxEdges": self.cfg.hnsw_m, "numEdgeCandidates": self.cfg.hnsw_ef_construction},
-        }
+    def _wait_index_gone(self, timeout_s: float = 120) -> None:
+        deadline = time.perf_counter() + timeout_s
+        while time.perf_counter() < deadline:
+            try:
+                if not list(self.col.list_search_indexes(self.INDEX)):
+                    return
+            except OperationFailure:
+                return
+            time.sleep(0.5)
+
+    def build_index(self):
+        definition = {"fields": [
+            {"type": "vector", "path": "embedding", "numDimensions": self.cfg.dims, "similarity": "cosine",
+             "hnswOptions": {"maxEdges": self.cfg.hnsw_m, "numEdgeCandidates": self.cfg.hnsw_ef_construction}},
+            {"type": "filter", "path": "label"},
+        ]}
         t0 = time.perf_counter()
-        self.col.create_search_index(SearchIndexModel(definition={"fields": [field]}, name=self.INDEX, type="vectorSearch"))
+        model = SearchIndexModel(definition=definition, name=self.INDEX, type="vectorSearch")
+        while True:
+            try:
+                self.col.create_search_index(model)
+                break
+            except OperationFailure as e:
+                if "already exists" not in str(e) or time.perf_counter() - t0 > 120:
+                    raise
+                time.sleep(1)
         while True:
             indexes = list(self.col.list_search_indexes(self.INDEX))
             if indexes and indexes[0].get("status") == "FAILED":
@@ -172,24 +398,57 @@ class AtlasVectorSearch(Engine):
                 raise TimeoutError(f"search index not queryable after {self.INDEX_TIMEOUT_S}s")
             time.sleep(0.1)
 
-    def searcher(self, param: int | str) -> Search:
+    def searcher(self, effort, label=None):
         stage = {"index": self.INDEX, "path": "embedding", "limit": self.cfg.k}
-        if param == EXACT:
+        if effort == EXACT:
             stage["exact"] = True
         else:
-            stage["numCandidates"] = int(param)
+            stage["numCandidates"] = int(effort)
+        if label is not None:
+            stage["filter"] = {"label": label}
         col = self.col
 
-        def search(q: np.ndarray) -> list[int]:
-            pipeline = [
-                {"$vectorSearch": {**stage, "queryVector": Binary.from_vector(q, BinaryVectorDtype.FLOAT32)}},
-                {"$project": {"_id": 1}},
-            ]
+        def search(q):
+            pipeline = [{"$vectorSearch": {**stage, "queryVector": _bin(q)}}, {"$project": {"_id": 1, "payload": 1}}]
             return [doc["_id"] for doc in col.aggregate(pipeline)]
 
         return search
 
-    def close(self) -> None:
+    def plan(self, effort, label=None):
+        return "mongot (pre-filter)" if label else "mongot"
+
+    def writer(self):
+        return _MongoWriter(self.cfg)
+
+    def _mongot_bytes(self) -> int | None:
+        """Size of mongot's Lucene data on disk; $collStats only sees mongod's own files."""
+        if not self.cfg.mongot_container:
+            return None
+        try:
+            out = subprocess.run(["docker", "exec", self.cfg.mongot_container, "du", "-sk", "/data/mongot"],
+                                 capture_output=True, text=True, timeout=30, check=True).stdout
+            return int(out.split()[0]) * 1024
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
+
+    def stats(self):
+        s = next(self.col.aggregate([{"$collStats": {"storageStats": {}}}]))["storageStats"]
+        mongod = s.get("storageSize", 0) + s.get("totalIndexSize", 0)
+        mongot = self._mongot_bytes()
+        return {"live_rows": s.get("count"), "vector_index_bytes": mongot,
+                "total_bytes": mongod + mongot if mongot is not None else None}
+
+    def oltp_setup(self, rows=OLTP_ROWS):
+        accounts = self.db["accounts"]
+        accounts.drop()
+        note = "x" * 200
+        for start in range(0, rows, 10_000):
+            accounts.insert_many([{"_id": i, "balance": 0, "note": note} for i in range(start, min(start + 10_000, rows))])
+
+    def oltp_client(self):
+        return _MongoOltp(self.cfg)
+
+    def close(self):
         self.client.close()
 
 

@@ -1,25 +1,50 @@
 import multiprocessing as mp
 import queue
+import random
 import time
 import traceback
 
 import numpy as np
 
-from .config import BenchConfig
-from .datasets import Dataset
+from .config import EXACT, BenchConfig
+from .datasets import Evaluator
 from .engines import Search, make_engine
 
+PROBE_LABEL = "probe"
 
-def _percentiles(latencies_s: np.ndarray, prefix: str = "") -> dict:
-    ms = latencies_s * 1000
-    return {f"{prefix}p{p}_ms": float(np.percentile(ms, p)) for p in (50, 95, 99)}
+
+def latency_summary(latencies_s, elapsed_s: float | None = None, prefix: str = "") -> dict:
+    lat = np.asarray(latencies_s, dtype=float) * 1000
+    if not len(lat):
+        return {f"{prefix}count": 0}
+    out = {f"{prefix}count": int(len(lat)), **{f"{prefix}p{p}_ms": float(np.percentile(lat, p)) for p in (50, 95, 99)}}
+    if elapsed_s:
+        out[f"{prefix}per_s"] = len(lat) / elapsed_s
+    return out
+
+
+def measure_serial(search: Search, evaluator: Evaluator, warmup: int) -> dict:
+    """One client, one query at a time: recall and unloaded latency."""
+    queries = evaluator.queries
+    for q in queries[:warmup]:
+        search(q)
+    latencies, retrieved = [], []
+    t_start = time.perf_counter()
+    for q in queries:
+        t0 = time.perf_counter()
+        retrieved.append(search(q))
+        latencies.append(time.perf_counter() - t0)
+    total = time.perf_counter() - t_start
+    lat = latency_summary(latencies)
+    return {"recall": evaluator.mean_recall(retrieved), "serial_qps": len(queries) / total,
+            **{k: v for k, v in lat.items() if k != "count"}}
 
 
 def settle(search: Search, queries: np.ndarray, stable_s: float = 15.0, tolerance: float = 0.25,
            timeout_s: float = 300.0, sample: int = 200, min_pass_s: float = 1.0) -> float:
     """Block until the index stops changing; returns seconds waited.
 
-    "Queryable" is not "finished": mongot keeps merging Lucene segments after an Atlas index
+    "Queryable" is not "finished": mongot keeps merging Lucene segments after an index
     reports ready, which changes both results and latency. Settled means repeated passes over
     a query sample return identical ids at a steady QPS for `stable_s` seconds. Passes run for
     at least `min_pass_s` because sub-second timings are too noisy to compare.
@@ -49,111 +74,186 @@ def settle(search: Search, queries: np.ndarray, stable_s: float = 15.0, toleranc
     return time.perf_counter() - t_start
 
 
-def measure_serial(search: Search, ds: Dataset, warmup: int) -> dict:
-    """One client, one query at a time: recall and unloaded latency."""
-    queries = ds.queries
-    for q in queries[:warmup]:
-        search(q)
+# ------------------------------------------------------------------ worker processes
 
-    latencies = np.empty(len(queries))
-    retrieved = []
-    t_start = time.perf_counter()
-    for i, q in enumerate(queries):
+
+def _wait_until(t: float) -> None:
+    while (left := t - time.time()) > 0:
+        time.sleep(min(left, 0.001))
+
+
+def _run_search(state, start_at, deadline):
+    search, queries, i = state["search"], state["queries"], state["offset"]
+    latencies = []
+    _wait_until(start_at)
+    while time.time() < deadline:
         t0 = time.perf_counter()
-        retrieved.append(search(q))
-        latencies[i] = time.perf_counter() - t0
-    total = time.perf_counter() - t_start
-
-    return {
-        "recall": float(np.mean([ds.recall(i, ids) for i, ids in enumerate(retrieved)])),
-        "serial_qps": len(queries) / total,
-        **_percentiles(latencies),
-    }
+        search(queries[i % len(queries)])
+        latencies.append(time.perf_counter() - t0)
+        i += 1
+    state["offset"] = i
+    return {"latencies": latencies, "end": time.time()}
 
 
-def _load_worker(engine_name: str, cfg: BenchConfig, queries: np.ndarray, offset: int, warmup: int, commands, results):
+def _run_write(state, start_at, deadline):
+    writer, ops, rate = state["writer"], state["ops"], state["rate"]
+    latencies, applied = [], 0
+    _wait_until(start_at)
+    t_start = time.time()
+    for op in ops:
+        if time.time() >= deadline:
+            break
+        if rate:
+            _wait_until(t_start + applied / rate)
+        t0 = time.perf_counter()
+        kind = op[0]
+        if kind == "insert":
+            writer.insert(op[1], op[2], op[3])
+        elif kind == "update":
+            writer.update(op[1], op[2])
+        else:
+            writer.delete(op[1])
+        latencies.append(time.perf_counter() - t0)
+        applied += 1
+    return {"latencies": latencies, "applied": applied, "end": time.time()}
+
+
+def _run_oltp(state, start_at, deadline):
+    client, rng = state["client"], state["rng"]
+    latencies = []
+    _wait_until(start_at)
+    while time.time() < deadline:
+        t0 = time.perf_counter()
+        client.transact(rng.randrange(state["rows"]))
+        latencies.append(time.perf_counter() - t0)
+    return {"latencies": latencies, "end": time.time()}
+
+
+def _run_probe(state, start_at, deadline):
+    """Insert a uniquely-labelled doc, then poll a filtered search until it shows up."""
+    writer, search, interval = state["writer"], state["search"], state["interval"]
+    lags, timeouts, inserted = [], 0, []
+    _wait_until(start_at)
+    while time.time() < deadline - 1:
+        doc_id = state["next_id"]
+        state["next_id"] += 1
+        vec = state["rng"].standard_normal(state["dims"]).astype(np.float32)
+        vec /= np.linalg.norm(vec)
+        writer.insert(doc_id, PROBE_LABEL, vec)
+        inserted.append(doc_id)
+        t0 = time.perf_counter()
+        while doc_id not in search(vec):
+            if time.perf_counter() - t0 > state["timeout"]:
+                timeouts += 1
+                break
+            time.sleep(0.005)
+        else:
+            lags.append(time.perf_counter() - t0)
+        time.sleep(interval)
+    for doc_id in inserted:
+        writer.delete(doc_id)
+    return {"lags": lags, "timeouts": timeouts, "end": time.time()}
+
+
+RUNNERS = {"search": _run_search, "write": _run_write, "oltp": _run_oltp, "probe": _run_probe}
+
+
+def _prepare(role, engine, state, payload):
+    if role == "search":
+        state["search"] = engine.searcher(payload["effort"], payload.get("label"))
+        for q in state["queries"][state["offset"] : state["offset"] + payload.get("warmup", 20)]:
+            state["search"](q)
+    elif role == "write":
+        state.setdefault("writer", engine.writer())
+        state["ops"], state["rate"] = payload["ops"], payload["rate"]
+    elif role == "oltp":
+        state.setdefault("client", engine.oltp_client())
+    elif role == "probe":
+        state.setdefault("writer", engine.writer())
+        state["search"] = engine.searcher(EXACT, PROBE_LABEL)
+        state.update(payload)
+
+
+def _worker(role, worker_idx, engine_name, cfg, init, commands, results):
     engine = make_engine(engine_name, cfg)
+    state = {**init, "rng": random.Random(worker_idx)}
+    if role == "probe":
+        state["rng"] = np.random.default_rng(worker_idx)
     try:
         while (cmd := commands.get()) is not None:
             if cmd[0] == "prepare":
-                search = engine.searcher(cmd[1])
-                for q in queries[offset : offset + warmup]:
-                    search(q)
-                results.put(("ready", offset, None))
-                continue
-
-            _, start_at, duration = cmd
-            deadline = start_at + duration
-            latencies = []
-            i = offset
-            while time.time() < start_at:
-                time.sleep(0.0005)
-            while time.time() < deadline:
-                t0 = time.perf_counter()
-                search(queries[i % len(queries)])
-                latencies.append(time.perf_counter() - t0)
-                i += 1
-            results.put(("done", offset, (latencies, time.time())))
+                _prepare(role, engine, state, cmd[1])
+                results.put(("ready", role, worker_idx, None))
+            else:
+                _, start_at, duration = cmd
+                results.put(("done", role, worker_idx, RUNNERS[role](state, start_at, start_at + duration)))
     except Exception:
-        results.put(("error", offset, traceback.format_exc()))
+        results.put(("error", role, worker_idx, traceback.format_exc()))
     finally:
+        for key in ("writer", "client"):
+            if key in state:
+                state[key].close()
         engine.close()
 
 
-class LoadGenerator:
-    """N client processes (one connection each) hammering the engine for a fixed duration.
+class Fleet:
+    """Groups of client processes (one connection each), started in lock-step.
 
     Processes rather than threads so Python driver overhead and the GIL don't cap throughput.
+    `roles` maps a role name to one init dict per worker.
     """
 
-    TIMEOUT_S = 600
+    TIMEOUT_S = 900
 
-    def __init__(self, engine_name: str, cfg: BenchConfig, queries: np.ndarray, clients: int, warmup: int):
+    def __init__(self, engine_name: str, cfg: BenchConfig, roles: dict[str, list[dict]]):
         ctx = mp.get_context("spawn")
-        self.clients = clients
         self.results = ctx.Queue()
-        self.commands = [ctx.Queue() for _ in range(clients)]
-        self.procs = [
-            ctx.Process(
-                target=_load_worker,
-                args=(engine_name, cfg, queries, i * len(queries) // clients, warmup, self.commands[i], self.results),
-                daemon=True,
-            )
-            for i in range(clients)
-        ]
-        for p in self.procs:
-            p.start()
+        self.workers: dict[tuple[str, int], tuple] = {}
+        for role, inits in roles.items():
+            for i, init in enumerate(inits):
+                q = ctx.Queue()
+                p = ctx.Process(target=_worker, args=(role, i, engine_name, cfg, init, q, self.results), daemon=True)
+                p.start()
+                self.workers[(role, i)] = (p, q)
 
-    def _collect(self, kind: str) -> list:
-        out = []
-        while len(out) < self.clients:
+    def _collect(self, expected: set) -> dict:
+        out = {}
+        while expected - out.keys():
             try:
-                status, worker, payload = self.results.get(timeout=self.TIMEOUT_S)
+                status, role, idx, payload = self.results.get(timeout=self.TIMEOUT_S)
             except queue.Empty:
-                raise TimeoutError(f"load workers did not report '{kind}' within {self.TIMEOUT_S}s") from None
+                raise TimeoutError(f"workers {sorted(expected - out.keys())} did not report") from None
             if status == "error":
-                raise RuntimeError(f"load worker {worker} failed:\n{payload}")
-            out.append(payload)
+                raise RuntimeError(f"{role} worker {idx} failed:\n{payload}")
+            out[(role, idx)] = payload
         return out
 
-    def run(self, param: int | str, duration: float) -> dict:
-        for c in self.commands:
-            c.put(("prepare", param))
-        self._collect("ready")
+    def prepare(self, payloads: dict[str, list[dict]]) -> None:
+        keys = set()
+        for role, per_worker in payloads.items():
+            for i, payload in enumerate(per_worker):
+                self.workers[(role, i)][1].put(("prepare", payload))
+                keys.add((role, i))
+        self._collect(keys)
 
+    def run(self, duration: float, counts: dict[str, int] | None = None) -> dict[str, list[dict]]:
+        """Run every worker, or only the first `counts[role]` workers of each listed role."""
+        keys = {k for k in self.workers if counts is None or k[1] < counts.get(k[0], 0)}
+        if not keys:
+            return {}
         start_at = time.time() + 0.25
-        for c in self.commands:
-            c.put(("run", start_at, duration))
-        done = self._collect("done")
-
-        latencies = np.concatenate([np.asarray(lat) for lat, _ in done])
-        elapsed = max(end for _, end in done) - start_at
-        return {"clients": self.clients, "load_qps": len(latencies) / elapsed, **_percentiles(latencies, "load_")}
+        for k in keys:
+            self.workers[k][1].put(("run", start_at, duration))
+        done = self._collect(keys)
+        by_role: dict[str, list[dict]] = {}
+        for (role, _), payload in sorted(done.items()):
+            by_role.setdefault(role, []).append({**payload, "elapsed": payload["end"] - start_at})
+        return by_role
 
     def close(self) -> None:
-        for c in self.commands:
-            c.put(None)
-        for p in self.procs:
+        for p, q in self.workers.values():
+            q.put(None)
+        for p, _ in self.workers.values():
             p.join(timeout=10)
             if p.is_alive():
                 p.terminate()
@@ -163,3 +263,14 @@ class LoadGenerator:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def combine(results: list[dict], key: str = "latencies", prefix: str = "") -> dict:
+    """Merge per-worker latency lists into throughput + percentiles."""
+    lat = [x for r in results for x in r[key]]
+    elapsed = max((r["elapsed"] for r in results), default=0)
+    return latency_summary(lat, elapsed, prefix)
+
+
+def search_fleet_inits(queries: np.ndarray, clients: int) -> list[dict]:
+    return [{"queries": queries, "offset": i * len(queries) // clients} for i in range(clients)]

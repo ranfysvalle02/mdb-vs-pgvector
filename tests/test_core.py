@@ -1,0 +1,176 @@
+import time
+
+import numpy as np
+import pytest
+
+from bench import stats
+from bench.datasets import Dataset, Evaluator, Snapshot, exact_ground_truth, payload_text, synthetic_labels
+from bench.runner import settle
+from bench.tracks.churn import Corpus, _partition
+
+
+def unit(x):
+    x = np.asarray(x, dtype=np.float32)
+    return x / np.linalg.norm(x, axis=-1, keepdims=True)
+
+
+@pytest.fixture
+def snap():
+    # ids 10..14; 12 and 13 are exact duplicates (a tie at rank 2/3).
+    vecs = unit([[1, 0, 0], [0.9, 0.1, 0], [0.8, 0.2, 0], [0.8, 0.2, 0], [0, 0, 1]])
+    labels = np.array(["a", "b", "a", "b", "a"], dtype=object)
+    return Snapshot(np.arange(10, 15), vecs, labels)
+
+
+Q = unit([[1, 0, 0]])
+
+
+def test_snapshot_lookup_marks_unknown_ids_dead(snap):
+    vecs, live = snap.lookup([12, 99, -1, 14])
+    assert live.tolist() == [True, False, False, True]
+    assert np.allclose(vecs[0], snap.vectors[2])
+    assert not vecs[1].any()
+
+
+def test_exact_ground_truth_orders_by_similarity(snap):
+    gt = exact_ground_truth(snap, Q, k=2)
+    assert gt.ids[0].tolist() == [10, 11]
+
+
+def test_recall_accepts_ties_with_kth_neighbor(snap):
+    ev = Evaluator(snap, Q, k=3)  # true top-3: 10, 11, and either 12 or 13
+    assert ev.recall(0, [10, 11, 12]) == 1.0
+    assert ev.recall(0, [10, 11, 13]) == 1.0
+    assert ev.recall(0, [10, 11, 14]) == pytest.approx(2 / 3)
+
+
+def test_recall_ignores_duplicates_and_dead_ids(snap):
+    ev = Evaluator(snap, Q, k=2)
+    assert ev.recall(0, [10, 10]) == 0.5
+    assert ev.recall(0, [10, 12345]) == 0.5
+    assert ev.recall(0, []) == 0.0
+
+
+def test_filtered_recall_counts_only_matching_label(snap):
+    ev = Evaluator(snap, Q, k=2, label="a")  # label a: 10, 12, 14 -> top-2: 10, 12
+    assert ev.gt.ids[0].tolist() == [10, 12]
+    assert ev.recall(0, [10, 12]) == 1.0
+    assert ev.recall(0, [10, 11]) == 0.5  # 11 is closer but has label b: a filter violation
+
+
+def test_filtered_ground_truth_needs_k_matches(snap):
+    with pytest.raises(ValueError):
+        exact_ground_truth(snap, Q, k=3, label="b")
+
+
+def test_agreement_with_reference(snap):
+    ev = Evaluator(snap, Q, k=2)
+    assert ev.agreement(np.array([[10, 11, 12]])) == 1.0
+    assert ev.agreement(np.array([[10, 14]])) == 0.5
+
+
+def points(*pairs):
+    return [{"recall": r, "qps": q, "setting": f"s{i}"} for i, (r, q) in enumerate(pairs)]
+
+
+def test_pareto_drops_dominated_points():
+    front = stats.pareto(points((0.8, 100), (0.9, 50), (0.85, 40), (0.95, 60)), "qps")
+    assert [(p["recall"], p["qps"]) for p in front] == [(0.8, 100), (0.95, 60)]
+
+
+def test_qps_at_recall_interpolates_in_log_space():
+    r = stats.qps_at_recall(points((0.8, 1000), (1.0, 10)), 0.9, "qps")
+    assert r["interpolated"] and r["qps"] == pytest.approx(100)
+
+
+def test_qps_at_recall_exact_hit_and_unreached():
+    pts = points((0.8, 1000), (0.9, 500))
+    assert stats.qps_at_recall(pts, 0.9, "qps") == {"qps": 500, "interpolated": False, "between": ["s1"]}
+    assert stats.qps_at_recall(pts, 0.95, "qps") is None
+    below_all = stats.qps_at_recall(pts, 0.5, "qps")
+    assert below_all["qps"] == 1000 and not below_all["interpolated"]
+
+
+def test_spread():
+    assert stats.spread([3, 1, 2]) == {"median": 2.0, "min": 1.0, "max": 3.0, "n": 3}
+
+
+def make_dataset(n=50, d=8, seed=0):
+    rng = np.random.default_rng(seed)
+    vecs = unit(rng.standard_normal((n, d)))
+    return Dataset("t", vecs, synthetic_labels(n, rng), unit(rng.standard_normal((4, d))), n)
+
+
+def test_corpus_round_applies_consistently():
+    ds = make_dataset()
+    corpus = Corpus(ds, 40)
+    ops, effects = corpus.plan_round(8, {"update": 0.5, "delete": 0.25, "insert": 0.25}, np.random.default_rng(1))
+    kinds = [o[0] for o in ops]
+    assert kinds.count("update") == 4 and kinds.count("delete") == 2 and kinds.count("insert") == 2
+    touched = [o[1] for o in ops if o[0] != "insert"]
+    assert len(set(touched)) == len(touched), "a doc is updated or deleted at most once per round"
+    for e in effects:
+        corpus.apply(e)
+    snap = corpus.snapshot()
+    assert len(snap.ids) == 40 - 2 + 2
+    for op in ops:
+        if op[0] == "delete":
+            assert not snap.lookup([op[1]])[1][0]
+        else:
+            vecs, live = snap.lookup([op[1]])
+            assert live[0] and np.allclose(vecs[0], op[-1])
+    inserted = [o for o in ops if o[0] == "insert"]
+    assert all(o[1] >= len(ds.vectors) for o in inserted), "new ids never collide with existing ones"
+    pos = snap.position[inserted[0][1]]
+    assert snap.labels[pos] == inserted[0][2]
+
+
+def test_corpus_update_keeps_label():
+    ds = make_dataset()
+    corpus = Corpus(ds, 40)
+    ops, effects = corpus.plan_round(4, {"update": 1.0, "delete": 0.0, "insert": 0.0}, np.random.default_rng(2))
+    before = {o[1]: corpus.label[o[1]] for o in ops}
+    for e in effects:
+        corpus.apply(e)
+    assert all(corpus.label[i] == lbl for i, lbl in before.items())
+
+
+def test_partition_keeps_ops_with_their_effects():
+    ops = [("delete", i) for i in range(10)]
+    effects = [("delete", i, None, None) for i in range(10)]
+    parts = _partition(ops, effects, 3)
+    for w, (o, e) in enumerate(parts):
+        assert all(x[1] % 3 == w for x in o)
+        assert [x[1] for x in o] == [x[1] for x in e]
+
+
+def test_settle_returns_once_results_are_stable():
+    queries = unit(np.random.default_rng(0).standard_normal((5, 4)))
+    waited = settle(lambda q: [1, 2, 3], queries, stable_s=0.3, min_pass_s=0.05, timeout_s=5)
+    assert 0.3 <= waited < 5
+
+
+def test_settle_waits_while_results_change():
+    t0 = time.perf_counter()
+
+    def search(q):  # like an index still merging: results drift for 0.3s, then hold
+        elapsed = time.perf_counter() - t0
+        return [int(elapsed * 100)] if elapsed < 0.3 else [99]
+
+    queries = unit(np.random.default_rng(0).standard_normal((5, 4)))
+    waited = settle(search, queries, stable_s=0.2, min_pass_s=0.02, timeout_s=5)
+    assert waited >= 0.5
+
+
+def test_synthetic_labels_match_vectordbbench_mix():
+    labels = synthetic_labels(100_000, np.random.default_rng(0))
+    assert (labels == "label_50p").sum() == 50_000
+    assert (labels == "label_1p").sum() == 1_000
+    assert (labels == "label_0.1p").sum() == 100
+
+
+def test_payload_is_deterministic_and_sized():
+    assert payload_text(7, 1024) == payload_text(7, 1024)
+    assert payload_text(7, 1024) != payload_text(8, 1024)
+    assert abs(len(payload_text(7, 1024).encode()) - 1024) <= 16
+    assert payload_text(7, 0) == ""

@@ -1,46 +1,58 @@
-# Both engines get the same CPU/memory budget; override with BENCH_CPUS / BENCH_MEM.
+# Two topologies, selected with COMPOSE_PROFILES (default in .env: colocated).
+#
+#   colocated  one node per engine: Postgres + pgvector  vs  mongod + mongot (Atlas Local image)
+#   isolated   search off the operational node: Postgres primary + streaming replica (vector reads)
+#              vs  mongod + a separate mongot (the Search Nodes architecture)
+#
+# Every node gets the same CPU/memory cap; override with BENCH_CPUS / BENCH_MEM.
+# Image tags are pinned so results are reproducible; bump them deliberately.
+
 x-limits: &limits
   cpus: ${BENCH_CPUS:-4}
   mem_limit: ${BENCH_MEM:-4g}
 
+x-pg-env: &pg-env
+  POSTGRES_USER: bench
+  POSTGRES_PASSWORD: benchpassword
+  POSTGRES_DB: vectordb
+
+# Postgres flags (identical on every Postgres node): parallel HNSW builds allocate
+# maintenance_work_mem from /dev/shm (hence shm_size; Docker's default is 64 MB), and the graph must
+# fit in maintenance_work_mem or the build falls back to a much slower on-disk path.
+#   -c shared_buffers=1GB -c effective_cache_size=3GB -c maintenance_work_mem=1GB
+#   -c max_parallel_maintenance_workers=3
+
+x-pg-health: &pg-health
+  test: ["CMD-SHELL", "pg_isready -U bench -d vectordb"]
+  interval: 5s
+  timeout: 5s
+  retries: 10
+
 services:
+  # ------------------------------------------------------------------ colocated
   postgres:
-    image: pgvector/pgvector:pg17
+    profiles: [colocated]
+    image: pgvector/pgvector:0.8.7-pg17
     container_name: bench_postgres
+    labels: { bench.role: "postgres" }
     <<: *limits
-    # Parallel HNSW builds allocate all of maintenance_work_mem from /dev/shm (Docker default: 64 MB).
     shm_size: 2g
-    command:
-      - postgres
-      - -c
-      - shared_buffers=1GB
-      - -c
-      - effective_cache_size=3GB
-      - -c
-      # The HNSW graph must fit here or the build falls back to a much slower on-disk path.
-      - maintenance_work_mem=1GB
-      - -c
-      - max_parallel_maintenance_workers=3
-    ports:
-      - "5432:5432"
-    environment:
-      POSTGRES_USER: bench
-      POSTGRES_PASSWORD: benchpassword
-      POSTGRES_DB: vectordb
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U bench -d vectordb"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
+    command: >-
+      postgres -c shared_buffers=1GB -c effective_cache_size=3GB -c maintenance_work_mem=1GB
+      -c max_parallel_maintenance_workers=3
+    ports: ["5432:5432"]
+    environment: *pg-env
+    healthcheck: *pg-health
 
   mongodb:
-    # mongod + mongot (the Lucene-based search process) in one container.
-    image: mongodb/mongodb-atlas-local:latest
+    profiles: [colocated]
+    # mongod + mongot in one container.
+    image: mongodb/mongodb-atlas-local:8.3.17
     container_name: bench_atlas_local
+    labels: { bench.role: "mongod+mongot" }
     hostname: mongodb
     <<: *limits
-    ports:
-      - "27017:27017"
+    ports: ["27017:27017"]
     environment:
       MONGODB_INITDB_ROOT_USERNAME: bench
       MONGODB_INITDB_ROOT_PASSWORD: benchpassword
@@ -49,3 +61,86 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # ------------------------------------------------------------------ isolated
+  pg-primary:
+    profiles: [isolated]
+    image: pgvector/pgvector:0.8.7-pg17
+    container_name: bench_pg_primary
+    labels: { bench.role: "postgres primary" }
+    <<: *limits
+    shm_size: 2g
+    command: >-
+      postgres -c shared_buffers=1GB -c effective_cache_size=3GB -c maintenance_work_mem=1GB
+      -c max_parallel_maintenance_workers=3
+    ports: ["5433:5432"]
+    environment: *pg-env
+    volumes:
+      - ./docker/isolated/pg-primary-init.sh:/docker-entrypoint-initdb.d/10-replication.sh:ro
+    healthcheck: *pg-health
+
+  pg-replica:
+    profiles: [isolated]
+    image: pgvector/pgvector:0.8.7-pg17
+    container_name: bench_pg_replica
+    labels: { bench.role: "postgres replica (vector reads)" }
+    <<: *limits
+    shm_size: 2g
+    user: postgres
+    entrypoint: ["bash", "/pg-replica-start.sh"]
+    # hot_standby_feedback stops the primary from vacuuming rows the replica's queries still need.
+    command: >-
+      -c shared_buffers=1GB -c effective_cache_size=3GB -c maintenance_work_mem=1GB
+      -c max_parallel_maintenance_workers=3 -c hot_standby_feedback=on
+    ports: ["5434:5432"]
+    volumes:
+      - ./docker/isolated/pg-replica-start.sh:/pg-replica-start.sh:ro
+    depends_on:
+      pg-primary: { condition: service_healthy }
+    healthcheck: *pg-health
+
+  mongod:
+    profiles: [isolated]
+    image: mongodb/mongodb-community-server:8.3.17-ubi8
+    container_name: bench_mongod
+    labels: { bench.role: "mongod" }
+    hostname: mongod
+    <<: *limits
+    command: ["mongod", "--config", "/etc/mongod.conf"]
+    ports: ["27018:27017"]
+    volumes:
+      - ./docker/isolated/mongod.conf:/etc/mongod.conf:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  mongo-init:
+    profiles: [isolated]
+    image: mongodb/mongodb-community-server:8.3.17-ubi8
+    container_name: bench_mongo_init
+    entrypoint: ["mongosh", "--host", "mongod:27017", "--quiet", "/mongo-init.js"]
+    volumes:
+      - ./docker/isolated/mongo-init.js:/mongo-init.js:ro
+    depends_on:
+      mongod: { condition: service_healthy }
+    restart: "no"
+
+  mongot:
+    profiles: [isolated]
+    image: mongodb/mongodb-community-search:1.79.1
+    container_name: bench_mongot
+    labels: { bench.role: "mongot" }
+    hostname: mongot
+    <<: *limits
+    # mongot insists on a password file only its owner can read.
+    entrypoint:
+      - sh
+      - -c
+      - printf %s mongotpassword > /tmp/mongot-pwfile && chmod 400 /tmp/mongot-pwfile &&
+        exec /mongot-on-prem/mongot --config /mongot-on-prem/config.default.yml
+    volumes:
+      - ./docker/isolated/mongot.conf:/mongot-on-prem/config.default.yml:ro
+    depends_on:
+      mongo-init: { condition: service_completed_successfully }
