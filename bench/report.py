@@ -125,22 +125,42 @@ def _search_plot(res: dict, path: Path) -> None:
 # ------------------------------------------------------------------ filtered
 
 
+def _case_placement(key: str) -> str | None:
+    for placement in ("near", "far"):
+        if key.endswith(" " + placement):
+            return placement
+    return None
+
+
 def _filtered_md(res: dict, meta: dict) -> list[str]:
     engines = res["engines"]
     names, labels = list(engines), {n: e["label"] for n, e in engines.items()}
-    out = ["## Filtered search (selectivity sweep)", "",
-           "The filter keeps only documents with a given label; selectivity is the share of the corpus that matches. "
-           "Postgres picks its own plan for each filtered query (HNSW with iterative scan, a B-tree on the label, or a "
-           "sequential scan); the chosen plans are listed for each setting.", ""]
+    args = meta["args"]
+    intro = "The filter keeps only documents with a given label; selectivity is the share of the corpus that matches."
+    if args.get("label_mode") == "cluster":
+        intro += " Each label is a ball in embedding space, so documents that share a label are neighbors."
+    placements = args.get("query_placement") or ["shipped"]
+    if placements != ["shipped"]:
+        where = ("built from documents in the region (`near`) or from the documents farthest from it (`far`)"
+                 if args.get("query_source") == "synthetic" else
+                 "the dataset's queries closest to the region (`near`) or farthest from it (`far`)")
+        intro += f" Each region is measured with queries {where}."
+    intro += (" Postgres picks its own plan for each filtered query (HNSW with iterative scan, a B-tree on the label, "
+              "or a sequential scan); the chosen plans are listed for each setting.")
+    out = ["## Filtered search (selectivity sweep)", "", intro, ""]
     out += _setup_table(engines) + [""]
+    corr = res.get("correlation") or {}
+    corr_col = " | true top-100 in filter" if corr else ""
     out += ["| filter | matches | recall target | " + " | ".join(labels[n] + " QPS" for n in names) +
-            " | faster | " + " | ".join(labels[n] + " max recall" for n in names) + " | pgvector plans |",
-            "|---|---:|---|" + "---:|" * len(names) + "---|" + "---:|" * len(names) + "---|"]
-    for row in filtered_summary(res, meta["args"]["filtered_recall_targets"]):
+            " | faster | " + " | ".join(labels[n] + " max recall" for n in names) + " | pgvector plans" + corr_col + " |",
+            "|---|---:|---|" + "---:|" * len(names) + "---|" + "---:|" * len(names) + "---|" +
+            ("---:|" if corr else "")]
+    for row in filtered_summary(res, args["filtered_recall_targets"]):
+        overlap = f" | {corr[row['label']]:.0%}" if corr else ""
         out.append(f"| {row['label']} | {row['selectivity']:.2%} | {row['target']} | " +
                    " | ".join(_qps(row.get(n)) for n in names) + f" | {_winner(row, names, labels)} | " +
                    " | ".join(f"{row[f'{n}_max_recall']:.4f}" for n in names) +
-                   f" | {', '.join(row.get('pgvector_plans', [])) or '-'} |")
+                   f" | {', '.join(row.get('pgvector_plans', [])) or '-'}{overlap} |")
     for n, e in engines.items():
         out += ["", f"<details><summary>{e['label']} per setting</summary>", "",
                 "| filter | setting | plan | recall | rows returned (mean of k) | queries < k rows | empty | "
@@ -161,13 +181,18 @@ def _filtered_plot(res: dict, meta: dict, path: Path) -> None:
     fig, axes = plt.subplots(1, len(targets), figsize=(6 * len(targets), 4.5), squeeze=False)
     for ax, target in zip(axes[0], targets):
         rows = sorted((r for r in summary if r["target"] == target), key=lambda r: r["selectivity"])
+        placements = list(dict.fromkeys(_case_placement(r["label"]) for r in rows))
         for n, e in res["engines"].items():
-            xs = [r["selectivity"] * 100 for r in rows if r.get(n)]
-            ys = [r[n]["qps"] for r in rows if r.get(n)]
-            ax.plot(xs, ys, "o-", color=COLORS.get(n), label=e["label"])
+            for placement in placements:
+                got = [r for r in rows if r.get(n) and _case_placement(r["label"]) == placement]
+                if not got:
+                    continue
+                legend = e["label"] if placements == [None] else f"{e['label']}, {placement or 'shipped'}"
+                ax.plot([r["selectivity"] * 100 for r in got], [r[n]["qps"] for r in got],
+                        "o--" if placement == "far" else "o-", color=COLORS.get(n), label=legend)
         ax.set(xscale="log", yscale="log", xlabel="% of corpus matching the filter (log)", ylabel="QPS (log)",
                title=f"Filtered QPS at recall {target}")
-        ticks = [r["selectivity"] * 100 for r in rows]
+        ticks = list(dict.fromkeys(r["selectivity"] * 100 for r in rows))
         ax.set_xticks(ticks, [f"{t:g}%" for t in ticks])
         ax.minorticks_off()
         ax.grid(alpha=0.3)

@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 from bench import stats
-from bench.datasets import Dataset, Evaluator, Snapshot, exact_ground_truth, payload_text, synthetic_labels
+from bench.datasets import (
+    Dataset, Evaluator, Snapshot, cluster_labels, exact_ground_truth, neighbor_overlap, payload_text,
+    placed_queries, region_queries, synthetic_labels,
+)
 from bench.runner import measure_serial, settle
 from bench.tracks.churn import Corpus, _partition
 
@@ -177,6 +180,53 @@ def test_synthetic_labels_match_vectordbbench_mix():
     assert (labels == "label_50p").sum() == 50_000
     assert (labels == "label_1p").sum() == 1_000
     assert (labels == "label_0.1p").sum() == 100
+
+
+def test_cluster_labels_are_disjoint_balls():
+    rng = np.random.default_rng(0)
+    vecs = unit(rng.standard_normal((2_000, 16)).astype(np.float32))
+    labels = cluster_labels(vecs, np.random.default_rng(1))
+    assert np.array_equal(labels, cluster_labels(vecs, np.random.default_rng(1)))
+    assert (labels == "label_50p").sum() == 1_000
+    assert (labels == "label_1p").sum() == 20
+    assert (labels == "label_0.1p").sum() == 2
+    assert (labels == "label_foo").sum() == 2_000 - sum((labels == f"label_{p}").sum() for p in (
+        "50p", "20p", "10p", "5p", "2p", "1p", "0.5p", "0.2p", "0.1p"))
+    member = labels == "label_1p"
+    centroid = vecs[member].mean(axis=0)
+    centroid /= np.linalg.norm(centroid)
+    with np.errstate(all="ignore"):  # Apple Accelerate warns on this sgemm; the values are finite
+        inside, outside = (vecs[member] @ centroid).mean(), (vecs[~member] @ centroid).mean()
+    assert inside > outside + 0.15
+
+
+def test_placed_queries_split_around_the_centroid():
+    rng = np.random.default_rng(0)
+    vecs = unit(rng.standard_normal((100, 8)).astype(np.float32))
+    labels = np.array(["a"] * 20 + ["b"] * 80, dtype=object)
+    queries = unit(rng.standard_normal((30, 8)).astype(np.float32))
+    near = placed_queries(vecs, labels, queries, "a", 5, "near")
+    far = placed_queries(vecs, labels, queries, "a", 5, "far")
+    centroid = vecs[:20].mean(axis=0)
+    centroid /= np.linalg.norm(centroid)
+    assert (near @ centroid).min() > (far @ centroid).max()
+
+
+def test_region_queries_land_inside_or_outside_the_cluster():
+    rng = np.random.default_rng(0)
+    blobs, labels = [], []
+    for i in range(4):
+        center = np.zeros(16, np.float32)
+        center[i] = 1.0
+        blobs.append(unit(center + 0.01 * rng.standard_normal((200, 16)).astype(np.float32)))
+        labels += [f"c{i}"] * 200
+    vecs = np.vstack(blobs)
+    labels = np.array(labels, dtype=object)
+    snap = Snapshot(np.arange(len(vecs)), vecs, labels)
+    near = region_queries(vecs, labels, "c0", 30, "near", np.random.default_rng(1))
+    far = region_queries(vecs, labels, "c0", 30, "far", np.random.default_rng(1))
+    assert neighbor_overlap(snap, near, "c0", depth=10) > 0.9
+    assert neighbor_overlap(snap, far, "c0", depth=10) < 0.05
 
 
 def test_payload_is_deterministic_and_sized():

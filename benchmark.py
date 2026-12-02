@@ -81,6 +81,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     d.add_argument("--payload-bytes", type=int, default=1024,
                    help="text stored with every doc and returned with every hit, by both engines")
     d.add_argument("--seed", type=int, default=42)
+    d.add_argument("--label-mode", choices=["shipped", "cluster"], default="shipped",
+                   help="shipped: the dataset's own labels (VectorDBBench's are independent of the vectors); "
+                        "cluster: each label is a ball in embedding space")
 
     i = p.add_argument_group("index (identical on both engines)")
     i.add_argument("--m", type=int, default=16, help="HNSW max edges per node (pgvector m / MongoDB maxEdges)")
@@ -113,6 +116,13 @@ def parse_args(argv=None) -> argparse.Namespace:
     s.add_argument("--atlas-num-candidates", default=DEFAULT_SWEEP)
     s.add_argument("--labels", default="label_50p,label_10p,label_1p,label_0.1p",
                    help=f"filter labels; available: {', '.join('label_' + x for x in LABEL_PERCENTS)}")
+    s.add_argument("--query-placement", choices=["shipped", "near", "far", "both"], default="shipped",
+                   help="shipped: the dataset's queries for every label; near/far: queries inside or outside "
+                        "each label's region; both: near and far")
+    s.add_argument("--query-source", choices=["dataset", "synthetic"], default="dataset",
+                   help="dataset: take near/far from the dataset's queries; synthetic: build them from "
+                        "documents in the region, or from the documents farthest from it")
+    s.add_argument("--placed-queries", type=int, default=400, help="queries per label for near/far placements")
     s.add_argument("--pg-filtered-ef", default=DEFAULT_FILTERED_SWEEP)
     s.add_argument("--atlas-filtered-candidates", default=DEFAULT_FILTERED_SWEEP)
     s.add_argument("--filtered-recall-targets", type=floats, default=floats("0.9,0.95"))
@@ -157,6 +167,9 @@ def parse_args(argv=None) -> argparse.Namespace:
             if bad:
                 p.error(f"{name} search effort must be between k={a.k} and {EFFORT_LIMITS[name]}: {bad}")
     a.labels = [x.strip() for x in a.labels.split(",") if x.strip()]
+    a.query_placement = ["near", "far"] if a.query_placement == "both" else [a.query_placement]
+    if a.query_source == "synthetic" and a.query_placement == ["shipped"]:
+        p.error("--query-source synthetic needs --query-placement near, far, or both")
     a.vector_clients = ints(a.vector_clients) if isinstance(a.vector_clients, str) else a.vector_clients
     a.tracks = list(TRACKS) if a.track == "all" else [t.strip() for t in a.track.split(",") if t.strip()]
     if unknown := [t for t in a.tracks if t not in TRACKS]:
@@ -210,16 +223,26 @@ def _limits() -> str:
 def main(argv=None) -> None:
     a = parse_args(argv)
     started = datetime.now()
-    out_dir = a.out / (f"{started:%Y%m%d-%H%M%S}-{a.topology}-{'+'.join(a.tracks) if a.track != 'all' else 'all'}-"
-                       f"{a.dataset.replace(':', '_').replace('/', '_')}")
+    tag = a.dataset.replace(":", "_").replace("/", "_")
+    if a.label_mode != "shipped":
+        tag += f"-{a.label_mode}"
+    out_dir = a.out / (f"{started:%Y%m%d-%H%M%S}-{a.topology}-{'+'.join(a.tracks) if a.track != 'all' else 'all'}-{tag}")
     out_dir.mkdir(parents=True, exist_ok=True)
     log = open(out_dir / "run.log", "w", buffering=1)
     sys.stdout = Tee(sys.__stdout__, log)
 
     t = TOPOLOGIES[a.topology]
     print(f"Loading dataset {a.dataset} ...", flush=True)
-    ds = load_dataset(a.dataset, a.k, a.queries, a.docs, seed=a.seed)
-    print("  " + ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v:,}" for k, v in ds.stats.items()))
+    ds = load_dataset(a.dataset, a.k, a.queries, a.docs, seed=a.seed, label_mode=a.label_mode)
+
+    def _stat(key: str, value) -> str:
+        if isinstance(value, float):
+            return f"{key}={value:.3f}"
+        if isinstance(value, int):
+            return f"{key}={value:,}"
+        return f"{key}={value}"
+
+    print("  " + ", ".join(_stat(k, v) for k, v in ds.stats.items()))
     cfg = BenchConfig(
         topology=a.topology,
         pg_dsn=a.pg_dsn or t["pg_dsn"],

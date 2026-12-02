@@ -23,7 +23,7 @@ one Apple Silicon host. pgvector 0.8.7 on PostgreSQL 17.12; MongoDB 8.3.17 (Atla
 | Filter matching 1% | **MongoDB 5.9x** (Lucene goes exact per segment; Postgres falls back to B-tree + sort) |
 | Filter matching 0.1% | pgvector 1.4x (B-tree + sort over ~100 rows) |
 | pgvector out of the box (`iterative_scan=off`, `ef_search=40`), filter matching 2-20% | **Short results:** 72-100% of queries return fewer than 10 rows, up to 45% return none; recall 0.08-0.75. `relaxed_order` fixes it (0.94-0.97) |
-| Does pre-filtering cost MongoDB recall? | Not on these (uncorrelated) filters: at `numCandidates=40` recall rises from 0.94 unfiltered to 0.96-1.00 filtered |
+| Does pre-filtering cost MongoDB recall? | No on these filters. Uncorrelated: recall rises from 0.94 unfiltered to 0.96-1.00. Query outside a filtered region: MongoDB stays at 0.98-1.00 while pgvector's default falls to 0.01-0.12 |
 | Write-to-searchable lag | **pgvector ~1 ms** (synchronous index) vs MongoDB ~750 ms (asynchronous mongot) |
 | Write throughput under query load | **MongoDB 500/s at 8 ms p99** vs pgvector ~370/s at 28 ms p99 (target 500/s) |
 | Recall after 30% of the corpus churned | pgvector 0.962 -> 0.956 (recovers with VACUUM); MongoDB flat at ~0.97 |
@@ -35,6 +35,14 @@ Neither engine "wins". pgvector is faster per query at the same recall and has i
 freshness; MongoDB is far better at selective filters and exact search, absorbs writes more
 cheaply, and needs no vacuum. Full tables are in [Results](#results), and the trade-offs behind them
 in [What the numbers mean](#what-the-numbers-mean).
+
+## Read more
+
+- [The benchmark, digested](blog-2.md): every track in plain language, with what to take away for your workload.
+- [pgvector vs Atlas Vector Search](blog-1.md): the architectures behind the numbers: synchronous HNSW
+  inside Postgres vs a Lucene-based `mongot` beside `mongod`, post-filtering vs pre-filtering, vacuum vs merges.
+- [Exploring the scaling laws of Lucene](blog-lucene.md): why Lucene is fast at filtering, why it struggles
+  with a million fields, and how the same machinery shapes filtered vector search.
 
 ## Why this benchmark is different
 
@@ -79,7 +87,7 @@ Progress prints live; `python -m bench.report results/<run>/results.json` re-ren
 | Track | What it measures |
 |---|---|
 | `search` | Recall vs throughput for each engine's search-effort knob (`hnsw.ef_search` 10-1000 + exact; `numCandidates` 10-1000 + exact). Serial latency (1 client) and throughput under `--clients` concurrent processes, `--repeats` runs each. Summary: QPS at recall 0.80 / 0.90 / 0.95 / 0.99. |
-| `filtered` | The same sweep with a label filter at 50%, 10%, 1% and 0.1% selectivity (`--labels` takes any of 50p, 20p, 10p, 5p, 2p, 1p, 0.5p, 0.1p). Postgres plans each query itself (HNSW, B-tree + sort, or sequential scan) and the plan is reported, along with how many queries returned fewer than k rows; `--pg-iterative-scan` picks `off` (pgvector's default), `strict_order` or `relaxed_order` (this benchmark's default). MongoDB pre-filters in mongot via a `filter` field in the index. |
+| `filtered` | The same sweep with a label filter at 50%, 10%, 1% and 0.1% selectivity (`--labels` takes any of 50p, 20p, 10p, 5p, 2p, 1p, 0.5p, 0.1p). `--label-mode cluster` replaces the random labels with a ball in embedding space per selectivity, and `--query-placement near/far` aims queries into that ball or away from it. Postgres plans each query itself (HNSW, B-tree + sort, or sequential scan) and the plan is reported, along with how many queries returned fewer than k rows; `--pg-iterative-scan` picks `off` (pgvector's default), `strict_order` or `relaxed_order` (this benchmark's default). MongoDB pre-filters in mongot via a `filter` field in the index. |
 | `churn` | Each engine is calibrated to its cheapest setting with recall >= 0.95. Then 3 rounds, each rewriting 10% of the corpus (50% updates, 25% deletes, 25% inserts) at 500 writes/s while 4 clients query and a probe measures insert-to-searchable lag. After each round: wait until all writes are visible, re-score recall against exact ground truth for the new corpus, record dead rows and storage. Then each engine's recommended maintenance (`VACUUM`; optionally `REINDEX INDEX CONCURRENTLY`) and a final measurement. |
 | `contention` | 4 OLTP clients (point read + update on a 100k-row accounts table) on the operational node while vector clients step 0, 2, 4, 8. Reports OLTP throughput and p99 relative to no vector load. |
 
@@ -171,13 +179,67 @@ Recall@10 at effort 40, which is pgvector's default `ef_search`:
   higher `ef_search` to get there. MongoDB is faster from 10% down to 0.5%.
 
 These labels are independent of the vectors (each label's share of the true nearest neighbors
-matches its share of the corpus to within 0.7 points). Filters correlated with the query, such as a
-tenant whose documents sit far from the query, are the hard case for both approaches and aren't
-measured yet; see [Caveats](#caveats).
+matches its share of the corpus to within 0.7 points).
 
 Reproduce: run `python benchmark.py filtered --clients 0 --labels label_50p,label_20p,label_10p,label_5p,label_2p,label_1p,label_0.5p,label_0.1p`
 once per `--pg-iterative-scan` mode, then
 `python -m bench.compare results/<run>... --unfiltered results/<search run> --effort 40`.
+
+### When the filter is a region
+
+VectorDBBench's labels say nothing about where a document sits. A tenant, a language, or a category
+usually does: the matching documents are neighbors. For that case each label is a ball, the nearest
+documents to a seed, with later seeds placed far from earlier ones. A slice of 50% was left out,
+because on Cohere it is not a neighborhood (a member's own top-10 fall inside it 55% of the time,
+against a 50% base rate). At 10%, 5%, 2% and 0.5% they are: queries built from a member of the
+region have 25-67% of their true top-100 inside the label.
+
+Each query is one real document plus a little noise. **Inside** uses a member of the region.
+**Outside** uses one of the documents farthest from it, whose true top-100 fall in the label
+0.1-4% of the time. 400 queries, one client. Recall@10 at effort 40:
+
+Inside the region:
+
+| matches | pgvector `off` | `strict_order` | `relaxed_order` | MongoDB |
+|---|---|---:|---:|---:|
+| 10% | 0.94, 9% of queries < 10 rows, 1.5 ms | 0.96, 1.6 ms | 0.97, 1.6 ms | 0.98, 2.4 ms |
+| 5% | 0.96, 6% short, 1.3 ms | 0.98, 1.3 ms | 0.98, 1.3 ms | 0.99, 1.5 ms |
+| 2% | 0.81, 35% short, 1.5 ms | 0.91, 1.7 ms | 0.94, 1.8 ms | 1.00, 1.5 ms |
+| 0.5% | 1.00 (B-tree + sort), 1.4 ms | 1.00 (B-tree) | 1.00 (B-tree) | 1.00, 0.8 ms |
+
+Outside the region:
+
+| matches | pgvector `off` | `strict_order` | `relaxed_order` | MongoDB |
+|---|---|---:|---:|---:|
+| 10% | 0.12, 96% short, 60% empty, 1.5 ms | 0.76, 10.6 ms | 0.86, 10.0 ms | 0.98, 5.6 ms |
+| 5% | 0.01, 100% short, 93% empty, 1.4 ms | 0.67, 31 ms | 0.77, 31 ms | 1.00, 2.8 ms |
+| 2% | 0.07, 100% short, 76% empty, 1.4 ms | 0.69, 25 ms | 0.82, 24 ms | 1.00, 1.5 ms |
+| 0.5% | 1.00 (B-tree + sort), 1.4 ms | 1.00 (B-tree) | 1.00 (B-tree) | 1.00, 0.8 ms |
+
+![Cohere 100k clustered filters](docs/cohere-100k-cluster-filters.png)
+
+- **Inside the region, pgvector's default is mostly fine.** The unfiltered neighbors already carry
+  the label, so one `ef_search=40` pass fills the result. At 2% it slips (recall 0.81, 35% of
+  queries short). `relaxed_order` and MongoDB stay at 0.94 and 1.00.
+- **Outside the region, the default returns almost nothing.** Recall 0.01-0.12, and at 5%
+  93% of queries come back empty. The scan looks where the query is, and the matching documents
+  are somewhere else.
+- **Iterative scan walks toward the region and then stops.** At a 5% region, `relaxed_order`
+  stays at recall 0.77-0.79 and 31 ms from `ef_search=10` all the way to 400. `ef_search=1000`
+  finally flips to a B-tree scan plus exact sort: recall 1.00 in 15 ms, twice as fast as the
+  approximate plan. `strict_order` lands 0.10-0.14 lower at the same latency.
+  This is `hnsw.max_scan_tuples` (20,000) capping the walk.
+- **Pre-filtering held its recall.** At 10%, where MongoDB is still approximating
+  (`numCandidates=10` gives 0.91, `40` gives 0.98), a query outside the region scores the same
+  0.98 as a query inside it, in 5.6 ms. At 5%, `numCandidates=10` is already 0.999 in 3.4 ms.
+  At 2% and 0.5% that setting is 0.99 and 1.00.
+
+At 0.5% (500 documents) Postgres picks the B-tree for every query, inside or outside, so the
+approximate index never gets a vote.
+
+Reproduce: `python benchmark.py filtered --clients 0 --label-mode cluster --query-placement both --query-source synthetic --labels label_10p,label_5p,label_2p,label_0.5p`
+once per `--pg-iterative-scan` mode (the last run can include MongoDB), then
+`python -m bench.compare results/<run>... --effort 40`.
 
 ### Churn
 
@@ -249,6 +311,11 @@ Churn on the isolated topology:
   discards non-matching rows and a B-tree + sort, and its cost model misjudges that choice at
   several points (HNSW kept at 1% where the B-tree plan is 5x faster; a sequential scan chosen at
   50% with `ef_search=1000`).
+- **A region the query is outside of widens that gap.** pgvector's default post-filter returns
+  mostly empty results, because its one pass never reaches the region. Iterative scan spends
+  10-31 ms and stalls around recall 0.67-0.86, under `hnsw.max_scan_tuples`, while the B-tree plan
+  it eventually switches to is exact and faster. MongoDB's pre-filter stays at recall 0.98-1.00
+  in 1.5-5.6 ms. Queries inside the region are a different workload: the default pass is enough.
 - **Exact search favors MongoDB by an order of magnitude.** Useful for small tenants, small
   filtered sets and recall audits.
 - **Writes are a real trade-off.** pgvector maintains the graph synchronously: a committed row is
@@ -277,10 +344,9 @@ Churn on the isolated topology:
 - **Defaults, not tuning.** Both engines run near-default configs with the same HNSW parameters.
   Quantization (pgvector `halfvec`/`bit`, MongoDB scalar/binary), partitioning and replica counts
   are out of scope for these results; the harness accepts any DSN/URI to test them.
-- **Uncorrelated filters only.** VectorDBBench's labels are assigned independently of the vectors.
-  Filters correlated with the query (per-tenant or per-category data that clusters in embedding
-  space) can starve a pre-filtered graph walk of connected matching nodes, and push an iterative
-  scan into `hnsw.max_scan_tuples`; that case needs its own labels and isn't covered yet.
+- **Two filter geometries, both single-predicate.** The random labels and the single balls above
+  are the two extremes. A filter that unions many separate clusters (one category scattered across
+  the embedding space) is still open.
 - **100k docs.** At this size both indexes fit in memory. Larger sets (`--dataset cohere-1m`,
   `openai-500k`) are supported and are where memory pressure and Lucene's 5 GB segment cap start
   to matter.
@@ -299,6 +365,8 @@ Churn on the isolated topology:
 | `--clients`, `--duration`, `--repeats` | 8, 10 s, 3 | `--clients 0` = serial only |
 | `--pg-ef-search`, `--atlas-num-candidates` | `10,20,...,1000,exact` | search sweep |
 | `--labels`, `--pg-filtered-ef`, `--atlas-filtered-candidates` | 50p, 10p, 1p, 0.1p | filtered sweep |
+| `--label-mode` | `shipped` | `cluster`: each label is a ball in embedding space |
+| `--query-placement`, `--query-source`, `--placed-queries` | `shipped`, `dataset`, 400 | `near` / `far` / `both`; `synthetic` builds those queries from the documents |
 | `--pg-iterative-scan` | `relaxed_order` | `off` (pgvector's default), `strict_order`, `relaxed_order` |
 | `--rounds`, `--churn`, `--mix`, `--write-rate`, `--churn-clients` | 3, 0.1, 50/25/25, 500, 4 | churn |
 | `--reindex` | off | churn: also REINDEX the pgvector index |
@@ -318,5 +386,7 @@ bench/report.py         markdown tables and plots from results.json
 bench/compare.py        overlays several filtered runs (e.g. one per iterative_scan mode)
 bench/tracks/           search, filtered, churn, contention
 docker/isolated/        mongod / mongot config, replica bootstrap
+docs/                   plots referenced by the README and blog posts (docs/lucene/: Lucene diagrams)
+blog-*.md               write-ups: results digested, architecture comparison, Lucene internals
 tests/                  unit tests for recall, ground truth, interpolation, churn bookkeeping, settle
 ```

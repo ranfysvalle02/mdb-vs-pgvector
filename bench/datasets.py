@@ -259,6 +259,97 @@ def synthetic_labels(n: int, rng: np.random.Generator) -> np.ndarray:
     return labels
 
 
+def _centroid(vectors: np.ndarray) -> np.ndarray:
+    center = vectors.mean(axis=0)
+    norm = np.linalg.norm(center)
+    if norm == 0:
+        raise ValueError("centroid has zero length")
+    return (center / norm).astype(np.float32)
+
+
+def cluster_labels(vectors: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """VectorDBBench's selectivities, but each label is a ball in embedding space.
+
+    The tightest ball is carved out first. Every later seed is the remaining point farthest
+    from the seeds already chosen, so the regions sit apart instead of nesting. Whatever is
+    left over is `label_foo`, same as the random labeling.
+    """
+    vectors = np.ascontiguousarray(vectors, dtype=np.float32)
+    n = len(vectors)
+    labels = np.full(n, "label_foo", dtype=object)
+    remaining = np.ones(n, dtype=bool)
+    sizes = sorted(((p, int(round(n * float(p[:-1]) / 100))) for p in LABEL_PERCENTS), key=lambda x: x[1])
+    seeds: list[np.ndarray] = []
+    for p, size in sizes:
+        idx = np.flatnonzero(remaining)
+        if size < 1 or size > len(idx):
+            raise ValueError(f"label_{p} needs {size} documents, {len(idx)} remaining")
+        block = vectors[idx]
+        if not seeds:
+            seed_at = int(rng.integers(0, len(idx)))
+        else:
+            best = np.full(len(idx), -np.inf, np.float32)
+            stacked = np.stack(seeds)
+            for start in range(0, len(stacked), 4):
+                best = np.maximum(best, _matmul(block, stacked[start : start + 4].T).max(axis=1))
+            seed_at = int(np.argmin(best))
+        seed = int(idx[seed_at])
+        nearest = np.argpartition(-_matmul(block, vectors[seed]), size - 1)[:size]
+        labels[idx[nearest]] = f"label_{p}"
+        remaining[idx[nearest]] = False
+        seeds.append(vectors[seed])
+    return labels
+
+
+def placed_queries(vectors: np.ndarray, labels: np.ndarray, queries: np.ndarray, label: str, n: int,
+                   placement: str) -> np.ndarray:
+    """The `n` dataset queries closest to (`near`) or farthest from (`far`) a label's centroid."""
+    if placement not in ("near", "far"):
+        raise ValueError(placement)
+    centroid = _centroid(vectors[labels == label])
+    order = np.argsort(_matmul(queries, centroid), kind="stable")
+    pick = order[-n:] if placement == "near" else order[:n]
+    return np.ascontiguousarray(queries[pick])
+
+
+def region_queries(vectors: np.ndarray, labels: np.ndarray, label: str, n: int, placement: str,
+                   rng: np.random.Generator, noise: float = 0.02) -> np.ndarray:
+    """One real document per query, plus per-coordinate noise, then renormalized.
+
+    Averaging several documents sounds safer but lands off the data: embeddings sit in tight
+    topics, and the mean of documents from different topics is a vector nobody embedded.
+    `near` draws from the label. `far` draws from the documents farthest from that label.
+    """
+    if placement not in ("near", "far"):
+        raise ValueError(placement)
+    members = np.flatnonzero(labels == label)
+    if len(members) == 0:
+        raise ValueError(f"no documents with label {label!r}")
+    if placement == "near":
+        pool = members
+    else:
+        sims = _matmul(vectors, _centroid(vectors[members]))
+        n_far = max(n, int(round(0.01 * len(vectors))))
+        farthest = np.argpartition(sims, n_far - 1)[:n_far]
+        outside = farthest[labels[farthest] != label]
+        pool = outside if len(outside) >= min(n, 8) else farthest
+    pick = rng.choice(pool, size=n, replace=n > len(pool))
+    out = vectors[pick] + noise * rng.standard_normal((n, vectors.shape[1])).astype(np.float32)
+    out /= np.linalg.norm(out, axis=1, keepdims=True)
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def neighbor_overlap(snapshot: Snapshot, queries: np.ndarray, label: str, depth: int = 100) -> float:
+    """Share of the true nearest `depth` neighbors that carry `label`.
+
+    Equals the label's share of the corpus when the label is independent of the vectors, and is
+    much higher when the queries land inside the label's region.
+    """
+    depth = min(depth, len(snapshot.ids))
+    gt = exact_ground_truth(snapshot, queries, depth)
+    return float((snapshot.labels[snapshot.position[gt.ids]] == label).mean())
+
+
 def load_hdf5(path: str, rng: np.random.Generator):
     import h5py
 
@@ -276,7 +367,8 @@ def load_random(n: int, n_queries: int, dims: int, rng: np.random.Generator):
 
 
 def load_dataset(spec: str, k: int, n_queries: int, docs: int | None = None, reserve: float = 0.0,
-                 seed: int = 42, random_dims: int = 768, random_docs: int = 100_000) -> Dataset:
+                 seed: int = 42, random_dims: int = 768, random_docs: int = 100_000,
+                 label_mode: str = "shipped") -> Dataset:
     """`spec` is a VectorDBBench name (cohere-100k, ...), hdf5:<path>, or random.
 
     `docs` limits the initial corpus; `reserve` holds back that fraction of the vectors as a
@@ -296,10 +388,17 @@ def load_dataset(spec: str, k: int, n_queries: int, docs: int | None = None, res
     queries = queries[:n_queries]
     n_total = len(vectors)
     n_docs = min(docs or n_total, int(round(n_total * (1 - reserve))))
+    if label_mode == "cluster":
+        print("  building clustered labels (one ball per selectivity, seeds far apart) ...", flush=True)
+        labels = np.array(labels, copy=True)
+        labels[:n_docs] = cluster_labels(np.ascontiguousarray(vectors[:n_docs]), rng)
+        reference = {}  # shipped per-label neighbors describe the random labels, not these balls
+    elif label_mode != "shipped":
+        raise SystemExit(f"unknown label mode {label_mode!r}; choose shipped or cluster")
     if n_docs < n_total:
         reference = {}  # shipped ground truth only applies to the full train set
     ds = Dataset(spec, vectors, labels, queries, n_docs, {k_: v[: len(queries)] for k_, v in reference.items()})
     snap = ds.initial_snapshot()
     ds.stats = {"docs": n_docs, "reserve": n_total - n_docs, "queries": len(queries), "dims": ds.dims,
-                **difficulty_stats(snap, queries, k)}
+                "label_mode": label_mode, **difficulty_stats(snap, queries, k)}
     return ds
