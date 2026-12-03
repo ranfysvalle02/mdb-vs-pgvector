@@ -49,6 +49,7 @@ class BenchConfig:
     nomongot_address: str = "localhost:27029"
     nomongot_ca: str | None = None
     nomongot_token: str | None = None
+    nomongot_stream_mode: str = "auto"  # nomongot-stream: "auto" (per-segment router) or "finite"
 
     @property
     def pg_search_dsn(self) -> str:

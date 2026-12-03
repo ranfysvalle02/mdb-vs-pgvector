@@ -731,8 +731,13 @@ class NoMongoTStream(NoMongoT):
     # stream:"auto" is the production-intended router: each Lucene segment independently picks the
     # streaming walk or classic ANN, and a disconnected/underfilled streaming leaf falls back to
     # classic -- so it keeps classic's recall while using the streaming path where it is cheaper.
-    # (Forcing the finite pool with stream:true collapses on far-region filters; see the README.)
+    # --nomongot-stream-mode finite forces stream:true,limit:k instead (no per-segment fallback),
+    # which collapses on far-region filters; see the README's streaming-filtered section.
     mode = "stream_auto"
+
+    def __init__(self, cfg: BenchConfig):
+        super().__init__(cfg)
+        self.mode = "stream_finite" if getattr(cfg, "nomongot_stream_mode", "auto") == "finite" else "stream_auto"
 
 
 # The head-to-head default; nomongo-t engines are opt-in via --engines.

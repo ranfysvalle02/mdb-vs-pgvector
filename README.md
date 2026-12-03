@@ -43,7 +43,7 @@ in [What the numbers mean](#what-the-numbers-mean).
   inside Postgres vs a Lucene-based `mongot` beside `mongod`, post-filtering vs pre-filtering, vacuum vs merges.
 - [Exploring the scaling laws of Lucene](blog-lucene.md): why Lucene is fast at filtering, why it struggles
   with a million fields, and how the same machinery shapes filtered vector search.
-- [mongot without mongod](blog-x.md): adding nomongo-t as an optional third engine - the cost of the
+- [mongot without mongod](blog-3.md): adding nomongo-t as an optional third engine - the cost of the
   `mongod` hop, and what streaming/resumable filtered search does (and doesn't) buy at this scale.
 
 ## Why this benchmark is different
@@ -257,35 +257,42 @@ opt-in behind `--engines` and never changes the two-engine default (see
   a resumable graph walk that reseeds disconnected regions, run here as `stream: "auto"` (Lucene
   picks the streaming walk or classic ANN per segment).
 
-Same geometry as the clustered-region experiment above, queries placed **outside** the region
-(where post-filtering collapses), on a 20,000-doc subset, k=10, 1 client. Recall@10:
+Same geometry as the clustered-region experiment above, on the **full 100k Cohere corpus** (same
+seed, so identical labels), queries placed **outside** the region where post-filtering collapses,
+k=10, 1 client. Recall@10 at effort 10 / 40 / 160:
 
-| filter matches | effort | pgvector `relaxed_order` | MongoDB | nomongo-t (classic) | nomongo-t (streaming) |
-|---|---|---:|---:|---:|---:|
-| 10% | 10 / 40 | 0.909 / 0.921 (HNSW) | 0.993 / 0.999 | 0.910 / 0.998 | 0.910 / 0.998 |
-| 5% | 10 / 40 | 0.946 / 0.951 (HNSW) | 1.000 / 1.000 | 0.999 / 1.000 | 0.999 / 1.000 |
-| 2% | 10 / 40 | 1.000 / 1.000 (B-tree) | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
+| filter matches | pgvector `relaxed_order` (HNSW) | MongoDB | nomongo-t (classic) | nomongo-t (streaming) |
+|---|---:|---:|---:|---:|
+| 10% | 0.857 / 0.863 / 0.884 | 0.904 / 0.986 / 0.999 | 0.960 / 0.996 / 1.000 | 0.960 / 0.996 / 1.000 |
+| 5% | 0.772 / 0.774 / 0.785 | 0.999 / 1.000 / 1.000 | 1.000 / 1.000 / 1.000 | 1.000 / 1.000 / 1.000 |
+| 2% | 0.820 / 0.822 / 0.840 | 0.991 / 1.000 / 1.000 | 0.997 / 1.000 / 1.000 | 0.997 / 1.000 / 1.000 |
 
 ![Filtered QPS at equal recall, far-placed queries, with nomongo-t](docs/cohere-streaming-filtered.png)
 
-- **Pre-filtering is the same engine, and the `mongod` hop is measurable.** `nomongot` tracks
-  MongoDB's recall (they are the same Lucene), but serves it faster because nothing coordinates or
-  re-fetches: at effort 40 and equal recall, `nomongot` did **~1.3x** MongoDB's QPS (5% far: 1,112
-  vs 866; 2% far: 1,615 vs 1,246). That gap is the per-query cost of `mongod -> mongot -> mongod`,
-  isolated. Atlas Search Nodes are a different build; this only sizes the hop, not Atlas.
+- **Pre-filtering is the same engine, and the `mongod` hop is measurable - and grows at scale.**
+  `nomongot` tracks MongoDB's recall (they are the same Lucene), but serves it faster because
+  nothing coordinates or re-fetches: at equal recall, `nomongot` did **~2.2-3.3x** MongoDB's QPS
+  (effort 160, both at ~1.000 recall: 10% far 453 vs 193, 5% far 935 vs 284, 2% far 1,345 vs 625).
+  On the 20k subset this gap was only ~1.3x; at 100k the per-query `mongod -> mongot -> mongod`
+  coordination and document re-fetch cost a larger share. Atlas Search Nodes are a different build;
+  this only sizes the hop, not Atlas.
+- **pgvector cannot hold recall on these far filters at 100k.** Its pre-filter HNSW tops out at
+  0.88 / 0.79 / 0.84 recall (10% / 5% / 2%) even at effort 160 and never reaches the 0.9 line, so it
+  drops out of the equal-recall QPS plot entirely. Both Lucene engines sit at ~1.0 there.
 - **Automatic streaming keeps the recall.** `stream: "auto"` matched classic recall to the
   fourth decimal at every point, because the per-segment router sends a disconnected or underfilled
   filtered walk back to classic ANN - which is exactly the far-region case. Streaming neither helped
   nor hurt recall here, at comparable QPS.
 - **Forcing the finite stream is where it breaks.** Forcing `stream: true, limit: k` (the finite
   candidate pool, *without* the per-segment fallback) collapses on these far filters, the same
-  pathology as pgvector's non-exact iterative scan:
+  pathology as pgvector's non-exact iterative scan - and worse at 100k, where even effort 160 cannot
+  refill it:
 
-  | filter matches | forced-finite recall@10, effort 10 / 40 |
+  | filter matches | forced-finite recall@10, effort 10 / 40 / 160 |
   |---|---:|
-  | 10% | 0.234 / 0.866 |
-  | 5% | 0.201 / 0.788 |
-  | 2% | 0.198 / 0.916 |
+  | 10% | 0.059 / 0.378 / 0.856 |
+  | 5% | 0.032 / 0.199 / 0.681 |
+  | 2% | 0.049 / 0.367 / 0.743 |
 
   The finite walk explores out from the query and exhausts its pool before reaching the far cluster,
   and unlike classic it does not fall back to an exact per-segment scan. The safety nets that hold
@@ -293,16 +300,17 @@ Same geometry as the clustered-region experiment above, queries placed **outside
   pre-filter is cheap to materialize at this scale. Streaming is designed for the opposite regime -
   a single ~5 GB segment where materializing the filter alone costs
   [over 500 ms](https://github.com/beardsandbeers/nomongo-t/blob/main/docs/streaming-filtered-hnsw-design.md) -
-  which 20-100k docs never reach; the router correctly stays on classic, so streaming's latency win
-  has nothing to recover here.
+  which even 100k docs never reach; the router correctly stays on classic, so streaming's latency
+  win has nothing to recover here.
 
 Caveats specific to this engine: it is an **unofficial 0.x fork**, **built from source for native
 arm64** (the published image is amd64-only; emulation would void the latency numbers), reached over
 **direct gRPC** rather than the `$vectorSearch` path a real MongoDB deployment uses, and it is **not
 a general database**, so it has no operational workload and skips the `contention` track.
 
-Reproduce (after building the image, see [docker/nomongot/](docker/nomongot/README.md)):
-`python benchmark.py filtered --engines pgvector,atlas,nomongot,nomongot-stream --label-mode cluster --query-placement far --query-source synthetic --labels label_10p,label_5p,label_2p --clients 0 --docs 20000`.
+Reproduce (after building the image, see [docker/nomongot/](docker/nomongot/README.md)), full 100k:
+`python benchmark.py filtered --engines pgvector,atlas,nomongot,nomongot-stream --label-mode cluster --query-placement far --query-source synthetic --labels label_10p,label_5p,label_2p --atlas-filtered-candidates 10,40,160 --nomongot-filtered-candidates 10,40,160 --pg-filtered-ef 10,40,160 --clients 0`.
+Add `--engines nomongot-stream --nomongot-stream-mode finite` to reproduce the forced-finite collapse.
 
 ### Churn
 

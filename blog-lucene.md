@@ -464,16 +464,20 @@ miss. That is the missing third option beside pgvector's iterative scan (keep sc
 until k rows pass or `max_scan_tuples` stops you) and Lucene's pre-filter-with-exact-fallback.
 
 I [benchmarked it](README.md#a-third-filtering-strategy-streaming-filtered-search-optional) as an
-optional third engine, reached directly over gRPC with no `mongod`. Two things fell out, and neither
-was the headline I expected:
+optional third engine on the full 100k corpus, reached directly over gRPC with no `mongod` (full
+write-up: [mongot without mongod](blog-3.md)). Two things fell out, and neither was the headline I
+expected:
 
-- **The `mongod -> mongot` hop is real and roughly 1.3x.** Run the same Lucene pre-filter directly,
-  with no coordinator and no document fetch, and it serves about 1.3 times the queries per second at
-  the same recall. That is the per-query cost of the hop, isolated from the engine.
+- **The `mongod -> mongot` hop is real, and it grows with scale.** Run the same Lucene pre-filter
+  directly, with no coordinator and no document fetch, and it serves roughly 2-3 times the queries
+  per second at the same recall (at effort 160: 2.2x at 2% selectivity, 2.3x at 10%, 3.3x at 5%). On
+  a 20k subset the same gap was only ~1.3x; the per-query coordination and document re-fetch cost a
+  larger share as the corpus grows. That is the cost of the hop, isolated from the engine.
 - **At this scale, streaming correctly does nothing.** nomongo-t's automatic mode routes each segment
   to the streaming walk or to classic ANN, and on these filters it chose classic every time, matching
-  its recall exactly. Forcing the finite streaming pool instead *dropped* recall to 0.20-0.92 on
-  far-region filters, because that path skips the exact fallback. The safety nets that hold recall up
+  its recall exactly. Forcing the finite streaming pool instead *dropped* recall into the 0.03-0.86
+  range on far-region filters - never recovering past 0.86 even at effort 160 - because that path
+  skips the exact fallback. The safety nets that hold recall up
   only cost something when the pre-filter is expensive to materialize - a single ~5 GB segment where
   building the accepted-document set alone takes over half a second. That is the regime streaming is
   built for, and it is exactly the regime a 100k-document benchmark never enters. The feature isn't

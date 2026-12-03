@@ -107,6 +107,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     e.add_argument("--nomongot-address", help="override the nomongo-t gRPC address (host:port)")
     e.add_argument("--nomongot-ca", help="override the nomongo-t TLS CA/cert file")
     e.add_argument("--nomongot-token", help="override the nomongo-t bearer token file")
+    e.add_argument("--nomongot-stream-mode", choices=["auto", "finite"], default="auto",
+                   help="nomongot-stream walk: auto (per-segment router, recall-safe) or finite "
+                        "(forced finite pool, no exact fallback -- drops recall on far-region filters)")
 
     m = p.add_argument_group("measurement")
     m.add_argument("--clients", type=int, default=8, help="concurrent search client processes (0 = serial only)")
@@ -269,6 +272,7 @@ def main(argv=None) -> None:
         nomongot_address=a.nomongot_address or t["nomongot_address"],
         nomongot_ca=abspath(a.nomongot_ca or t["nomongot_ca"]),
         nomongot_token=abspath(a.nomongot_token or t["nomongot_token"]),
+        nomongot_stream_mode=a.nomongot_stream_mode,
     )
     skip = {"out", "pg_dsn", "pg_read_dsn", "mongo_uri", "sweeps", "filtered_efforts"}
     meta = {
