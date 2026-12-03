@@ -38,6 +38,7 @@ in [What the numbers mean](#what-the-numbers-mean).
 
 ## Read more
 
+- [TL;DR](TLDR.md): the verdict, who wins what, and when to choose which - in one page.
 - [The benchmark, digested](blog-2.md): every track in plain language, with what to take away for your workload.
 - [pgvector vs Atlas Vector Search](blog-1.md): the architectures behind the numbers: synchronous HNSW
   inside Postgres vs a Lucene-based `mongot` beside `mongod`, post-filtering vs pre-filtering, vacuum vs merges.
