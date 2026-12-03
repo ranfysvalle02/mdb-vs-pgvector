@@ -4,10 +4,12 @@ import numpy as np
 import pytest
 
 from bench import stats
+from bench.config import EXACT
 from bench.datasets import (
     Dataset, Evaluator, Snapshot, cluster_labels, exact_ground_truth, neighbor_overlap, payload_text,
     placed_queries, region_queries, synthetic_labels,
 )
+from bench.engines import DEFAULT_ENGINES, ENGINES, NoMongoT, NoMongoTStream, nomongot_query_body
 from bench.runner import measure_serial, settle
 from bench.tracks.churn import Corpus, _partition
 
@@ -234,3 +236,32 @@ def test_payload_is_deterministic_and_sized():
     assert payload_text(7, 1024) != payload_text(8, 1024)
     assert abs(len(payload_text(7, 1024).encode()) - 1024) <= 16
     assert payload_text(7, 0) == ""
+
+
+def test_nomongot_query_body_classic_and_exact():
+    classic = nomongot_query_body("classic", 10, 40, None, stored=True)
+    assert classic == {"path": "embedding", "limit": 10, "returnStoredSource": True, "numCandidates": 40}
+    exact = nomongot_query_body("classic", 10, EXACT, None, stored=False)
+    assert exact == {"path": "embedding", "limit": 10, "exact": True}  # no stored source, no numCandidates
+
+
+def test_nomongot_query_body_filter_and_streaming():
+    finite = nomongot_query_body("stream_finite", 10, 80, "label_1p", stored=True)
+    assert finite["filter"] == {"label": "label_1p"} and finite["numCandidates"] == 80
+    assert finite["stream"] is True
+    auto = nomongot_query_body("stream_auto", 10, 80, None, stored=False)
+    assert auto["stream"] == "auto" and "returnStoredSource" not in auto
+    # streaming is an approximate-only option: exact search never streams
+    assert "stream" not in nomongot_query_body("stream_finite", 10, EXACT, None, stored=True)
+
+
+def test_engine_registry_keeps_headline_default_two_way():
+    assert DEFAULT_ENGINES == ("pgvector", "atlas")  # a plain run stays pgvector vs MongoDB
+    assert set(ENGINES) == {"pgvector", "atlas", "nomongot", "nomongot-stream"}
+    assert ENGINES["nomongot"] is NoMongoT and ENGINES["nomongot-stream"] is NoMongoTStream
+    assert NoMongoT.mode == "classic" and NoMongoTStream.mode == "stream_auto"
+
+
+def test_only_general_databases_run_the_oltp_contention_track():
+    assert ENGINES["pgvector"].supports_oltp and ENGINES["atlas"].supports_oltp
+    assert not ENGINES["nomongot"].supports_oltp and not ENGINES["nomongot-stream"].supports_oltp

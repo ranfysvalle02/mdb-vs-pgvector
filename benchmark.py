@@ -24,13 +24,14 @@ from pathlib import Path
 from bench import report, ui
 from bench.config import EXACT, TOPOLOGIES, BenchConfig
 from bench.datasets import LABEL_PERCENTS, VECTORDBBENCH, load_dataset
-from bench.engines import ENGINES
+from bench.engines import DEFAULT_ENGINES, ENGINES
 from bench.tracks import churn, contention, filtered, search
 from bench.tracks.common import Context
 
 TRACKS = {"search": search, "filtered": filtered, "churn": churn, "contention": contention}
 ATLAS_MIN_EF_CONSTRUCTION = 100
-EFFORT_LIMITS = {"pgvector": 1000, "atlas": 10_000}
+LUCENE_ENGINES = {"atlas", "nomongot", "nomongot-stream"}  # mongot/Lucene: numEdgeCandidates >= 100
+EFFORT_LIMITS = {"pgvector": 1000, "atlas": 10_000, "nomongot": 10_000, "nomongot-stream": 10_000}
 DEFAULT_SWEEP = "10,20,40,80,160,320,640,1000,exact"
 DEFAULT_FILTERED_SWEEP = "10,40,100,200,400,1000"
 QUICK = {
@@ -97,10 +98,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     e.add_argument("--topology", choices=list(TOPOLOGIES), default="colocated",
                    help="colocated: one node per engine; isolated: Postgres primary + read replica vs "
                         "mongod + separate mongot (see docker-compose.yml profiles)")
-    e.add_argument("--engines", default=",".join(ENGINES), help=f"comma-separated subset of {list(ENGINES)}")
+    e.add_argument("--engines", default=",".join(DEFAULT_ENGINES),
+                   help=f"comma-separated subset of {list(ENGINES)} (default: {','.join(DEFAULT_ENGINES)}; "
+                        "nomongo-t engines need its server, see docker/nomongot/)")
     e.add_argument("--pg-dsn", help="override the topology's Postgres primary DSN")
     e.add_argument("--pg-read-dsn", help="override the topology's Postgres search DSN")
     e.add_argument("--mongo-uri", help="override the topology's MongoDB URI")
+    e.add_argument("--nomongot-address", help="override the nomongo-t gRPC address (host:port)")
+    e.add_argument("--nomongot-ca", help="override the nomongo-t TLS CA/cert file")
+    e.add_argument("--nomongot-token", help="override the nomongo-t bearer token file")
 
     m = p.add_argument_group("measurement")
     m.add_argument("--clients", type=int, default=8, help="concurrent search client processes (0 = serial only)")
@@ -114,6 +120,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     s = p.add_argument_group("search / filtered tracks")
     s.add_argument("--pg-ef-search", default=DEFAULT_SWEEP)
     s.add_argument("--atlas-num-candidates", default=DEFAULT_SWEEP)
+    s.add_argument("--nomongot-num-candidates", default=DEFAULT_SWEEP,
+                   help="numCandidates sweep for both nomongo-t engines (classic + streaming)")
     s.add_argument("--labels", default="label_50p,label_10p,label_1p,label_0.1p",
                    help=f"filter labels; available: {', '.join('label_' + x for x in LABEL_PERCENTS)}")
     s.add_argument("--query-placement", choices=["shipped", "near", "far", "both"], default="shipped",
@@ -125,6 +133,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     s.add_argument("--placed-queries", type=int, default=400, help="queries per label for near/far placements")
     s.add_argument("--pg-filtered-ef", default=DEFAULT_FILTERED_SWEEP)
     s.add_argument("--atlas-filtered-candidates", default=DEFAULT_FILTERED_SWEEP)
+    s.add_argument("--nomongot-filtered-candidates", default=DEFAULT_FILTERED_SWEEP,
+                   help="filtered numCandidates sweep for both nomongo-t engines")
     s.add_argument("--filtered-recall-targets", type=floats, default=floats("0.9,0.95"))
 
     c = p.add_argument_group("churn track")
@@ -156,11 +166,15 @@ def parse_args(argv=None) -> argparse.Namespace:
     a.engines = [x.strip() for x in a.engines.split(",") if x.strip()]
     if unknown := set(a.engines) - set(ENGINES):
         p.error(f"unknown engines: {sorted(unknown)}")
-    if "atlas" in a.engines and a.ef_construction < ATLAS_MIN_EF_CONSTRUCTION:
-        p.error(f"MongoDB requires numEdgeCandidates >= {ATLAS_MIN_EF_CONSTRUCTION}; raise --ef-construction "
-                "so both engines build the same graph")
-    a.sweeps = {"pgvector": efforts(a.pg_ef_search), "atlas": efforts(a.atlas_num_candidates)}
-    a.filtered_efforts = {"pgvector": efforts(a.pg_filtered_ef), "atlas": efforts(a.atlas_filtered_candidates)}
+    if LUCENE_ENGINES & set(a.engines) and a.ef_construction < ATLAS_MIN_EF_CONSTRUCTION:
+        p.error(f"mongot/Lucene requires numEdgeCandidates >= {ATLAS_MIN_EF_CONSTRUCTION}; raise "
+                "--ef-construction so every engine builds the same graph")
+    nomongot = efforts(a.nomongot_num_candidates)
+    nomongot_filtered = efforts(a.nomongot_filtered_candidates)
+    a.sweeps = {"pgvector": efforts(a.pg_ef_search), "atlas": efforts(a.atlas_num_candidates),
+                "nomongot": nomongot, "nomongot-stream": nomongot}
+    a.filtered_efforts = {"pgvector": efforts(a.pg_filtered_ef), "atlas": efforts(a.atlas_filtered_candidates),
+                          "nomongot": nomongot_filtered, "nomongot-stream": nomongot_filtered}
     for kind in (a.sweeps, a.filtered_efforts):
         for name, values in kind.items():
             bad = [v for v in values if v != EXACT and not a.k <= v <= EFFORT_LIMITS[name]]
@@ -243,6 +257,7 @@ def main(argv=None) -> None:
         return f"{key}={value}"
 
     print("  " + ", ".join(_stat(k, v) for k, v in ds.stats.items()))
+    abspath = lambda path: str(Path(path).resolve()) if path else path  # worker processes need it cwd-independent
     cfg = BenchConfig(
         topology=a.topology,
         pg_dsn=a.pg_dsn or t["pg_dsn"],
@@ -251,6 +266,9 @@ def main(argv=None) -> None:
         dims=ds.dims, k=a.k, hnsw_m=a.m, hnsw_ef_construction=a.ef_construction,
         pg_build_workers=a.pg_build_workers, payload_bytes=a.payload_bytes,
         mongot_container=t["mongot_container"], pg_iterative_scan=a.pg_iterative_scan,
+        nomongot_address=a.nomongot_address or t["nomongot_address"],
+        nomongot_ca=abspath(a.nomongot_ca or t["nomongot_ca"]),
+        nomongot_token=abspath(a.nomongot_token or t["nomongot_token"]),
     )
     skip = {"out", "pg_dsn", "pg_read_dsn", "mongo_uri", "sweeps", "filtered_efforts"}
     meta = {

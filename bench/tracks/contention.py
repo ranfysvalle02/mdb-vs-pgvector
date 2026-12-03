@@ -8,7 +8,7 @@ replica and MongoDB from a separate mongot, which is where this track is most te
 
 from .. import ui
 from ..datasets import Evaluator
-from ..engines import make_engine
+from ..engines import ENGINES, make_engine
 from ..runner import Fleet, combine, search_fleet_inits
 from .common import Context, calibrate, prepare
 
@@ -57,4 +57,8 @@ def run_engine(name: str, ctx: Context) -> dict:
 
 
 def run(ctx: Context) -> dict:
-    return {"engines": {name: run_engine(name, ctx) for name in ctx.args.engines}}
+    names = [n for n in ctx.args.engines if ENGINES[n].supports_oltp]
+    for name in ctx.args.engines:
+        if not ENGINES[name].supports_oltp:
+            print(f"  skipping {name} on the contention track (no operational/OLTP workload)")
+    return {"engines": {name: run_engine(name, ctx) for name in names}}

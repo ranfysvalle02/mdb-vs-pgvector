@@ -445,6 +445,44 @@ That is pre-filtering with a safety net, and its signature is all over the bench
 Newer Lucene releases keep refining how the graph is traversed under a filter. Which Lucene version a
 given mongot ships, and how that changes these numbers, is something the benchmark didn't test.
 
+### Making the filtered walk resumable
+
+Look again at the safety net. Step 3 says: if the HNSW walk visits more nodes than there are matching
+documents, give up and scan exactly. That is a *bounded* walk. It explores a fixed candidate budget
+out from the query's entry point, and if the matching documents are a cluster far from that point, it
+either stumbles into them within budget or bails to the exact scan. Both outcomes keep recall high,
+but both are one-shot: there is no "show me more" that continues the same walk.
+
+[nomongo-t](https://github.com/beardsandbeers/nomongo-t), an unofficial standalone fork of `mongot`,
+makes the walk *resumable*. A streaming filtered query opens a cursor over the pinned Lucene reader
+and keeps its frontier, its visited set and its per-segment queues alive across `getMore` calls. A
+page boundary needs no checkpoint, no graph replay, no new search. More than that, it
+[reseeds exhausted graph leaves](https://github.com/beardsandbeers/nomongo-t/blob/main/docs/deep-vector-streaming-design.md):
+when a segment's frontier empties, it finds the next unvisited vector ordinal and resumes level-zero
+expansion from there, so a full drain covers even the disconnected islands the bounded walk would
+miss. That is the missing third option beside pgvector's iterative scan (keep scanning the one graph
+until k rows pass or `max_scan_tuples` stops you) and Lucene's pre-filter-with-exact-fallback.
+
+I [benchmarked it](README.md#a-third-filtering-strategy-streaming-filtered-search-optional) as an
+optional third engine, reached directly over gRPC with no `mongod`. Two things fell out, and neither
+was the headline I expected:
+
+- **The `mongod -> mongot` hop is real and roughly 1.3x.** Run the same Lucene pre-filter directly,
+  with no coordinator and no document fetch, and it serves about 1.3 times the queries per second at
+  the same recall. That is the per-query cost of the hop, isolated from the engine.
+- **At this scale, streaming correctly does nothing.** nomongo-t's automatic mode routes each segment
+  to the streaming walk or to classic ANN, and on these filters it chose classic every time, matching
+  its recall exactly. Forcing the finite streaming pool instead *dropped* recall to 0.20-0.92 on
+  far-region filters, because that path skips the exact fallback. The safety nets that hold recall up
+  only cost something when the pre-filter is expensive to materialize - a single ~5 GB segment where
+  building the accepted-document set alone takes over half a second. That is the regime streaming is
+  built for, and it is exactly the regime a 100k-document benchmark never enters. The feature isn't
+  slower here; there is simply nothing for it to save, and the router knows it.
+
+The scaling laws cut both ways again: the same per-segment, immutable-reader design that makes
+pre-filtering cheap at small scale is what makes a resumable, reseeding cursor worth building at large
+scale.
+
 ## Takeaways
 
 - Lucene is fast because it writes **sorted, compressed, immutable** structures and searches **many

@@ -24,7 +24,10 @@ def prepare(engine: Engine, snapshot: Snapshot, ds: Dataset, ctx: Context) -> di
     """Ingest, index, warm up and settle; returns timings and size stats."""
     t0 = ui.step(f"ingest {len(snapshot.ids):,} docs")
     ingest_s = engine.load(snapshot.ids, snapshot.vectors, snapshot.labels)
-    ui.done(text=f"{ingest_s:.1f}s ({len(snapshot.ids) / ingest_s:,.0f} docs/s)")
+    # ingest_s == 0 means a sibling engine already ingested this corpus in-process (e.g. the
+    # nomongo-t classic + streaming engines share one physical index), so there is no rate to show.
+    rate = f"{len(snapshot.ids) / ingest_s:,.0f} docs/s" if ingest_s else "reused in-process index"
+    ui.done(text=f"{ingest_s:.1f}s ({rate})")
     ui.step("index build (until searchable)")
     index_s = engine.build_index()
     ui.done(text=f"{index_s:.1f}s")

@@ -8,3 +8,4 @@ pytest>=8
 
 # Optional
 h5py>=3.10        # --dataset hdf5:<path> (ann-benchmarks files)
+mongot-standalone-client==0.13.0  # --engines nomongot,nomongot-stream (standalone mongot over gRPC)

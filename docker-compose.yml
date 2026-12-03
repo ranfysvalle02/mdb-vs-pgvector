@@ -144,3 +144,26 @@ services:
       - ./docker/isolated/mongot.conf:/mongot-on-prem/config.default.yml:ro
     depends_on:
       mongo-init: { condition: service_completed_successfully }
+
+  # ------------------------------------------------- nomongo-t (optional third engine, any topology)
+  # Standalone mongot + Lucene over gRPC, no mongod. Build the image natively first (no amd64
+  # emulation) and copy out the generated TLS cert + token; see docker/nomongot/README.md. Enable
+  # with COMPOSE_PROFILES=colocated,nomongot (or isolated,nomongot).
+  nomongot:
+    profiles: [nomongot]
+    image: ${NOMONGOT_IMAGE:-nomongot:local}
+    container_name: bench_nomongot
+    labels: { bench.role: "nomongot (lucene direct)" }
+    hostname: nomongot
+    <<: *limits
+    ports: ["27029:27029"]
+    volumes:
+      - nomongot_data:/var/lib/mongot
+    healthcheck:
+      test: ["CMD", "mongotctl", "health"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+volumes:
+  nomongot_data:

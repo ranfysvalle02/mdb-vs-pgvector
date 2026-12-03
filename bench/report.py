@@ -7,7 +7,7 @@ from pathlib import Path
 from .stats import pareto, qps_at_recall
 from .ui import fmt_bytes
 
-COLORS = {"pgvector": "#336791", "atlas": "#00684A"}
+COLORS = {"pgvector": "#336791", "atlas": "#00684A", "nomongot": "#7E3FF2", "nomongot-stream": "#E8A33D"}
 
 
 def _plt():

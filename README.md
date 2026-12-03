@@ -43,6 +43,8 @@ in [What the numbers mean](#what-the-numbers-mean).
   inside Postgres vs a Lucene-based `mongot` beside `mongod`, post-filtering vs pre-filtering, vacuum vs merges.
 - [Exploring the scaling laws of Lucene](blog-lucene.md): why Lucene is fast at filtering, why it struggles
   with a million fields, and how the same machinery shapes filtered vector search.
+- [mongot without mongod](blog-x.md): adding nomongo-t as an optional third engine - the cost of the
+  `mongod` hop, and what streaming/resumable filtered search does (and doesn't) buy at this scale.
 
 ## Why this benchmark is different
 
@@ -241,6 +243,67 @@ Reproduce: `python benchmark.py filtered --clients 0 --label-mode cluster --quer
 once per `--pg-iterative-scan` mode (the last run can include MongoDB), then
 `python -m bench.compare results/<run>... --effort 40`.
 
+### A third filtering strategy: streaming filtered search (optional)
+
+The head-to-head above is pgvector vs MongoDB. There is a third way to filter a vector search, and
+a third engine to run it: [nomongo-t](https://github.com/beardsandbeers/nomongo-t), an unofficial
+fork of MongoDB's `mongot` that serves Lucene vector search over gRPC **with no `mongod`**. It is
+opt-in behind `--engines` and never changes the two-engine default (see
+[docker/nomongot/](docker/nomongot/README.md)). It adds two engines:
+
+- **`nomongot`** - the same Lucene pre-filter as MongoDB above, reached directly: no `mongod`
+  coordinator, no document fetch. A clean ablation of the `mongod -> mongot` hop.
+- **`nomongot-stream`** - nomongo-t's [streaming/resumable filtered HNSW](https://github.com/beardsandbeers/nomongo-t/blob/main/docs/streaming-filtered-hnsw-design.md),
+  a resumable graph walk that reseeds disconnected regions, run here as `stream: "auto"` (Lucene
+  picks the streaming walk or classic ANN per segment).
+
+Same geometry as the clustered-region experiment above, queries placed **outside** the region
+(where post-filtering collapses), on a 20,000-doc subset, k=10, 1 client. Recall@10:
+
+| filter matches | effort | pgvector `relaxed_order` | MongoDB | nomongo-t (classic) | nomongo-t (streaming) |
+|---|---|---:|---:|---:|---:|
+| 10% | 10 / 40 | 0.909 / 0.921 (HNSW) | 0.993 / 0.999 | 0.910 / 0.998 | 0.910 / 0.998 |
+| 5% | 10 / 40 | 0.946 / 0.951 (HNSW) | 1.000 / 1.000 | 0.999 / 1.000 | 0.999 / 1.000 |
+| 2% | 10 / 40 | 1.000 / 1.000 (B-tree) | 1.000 / 1.000 | 1.000 / 1.000 | 1.000 / 1.000 |
+
+![Filtered QPS at equal recall, far-placed queries, with nomongo-t](docs/cohere-streaming-filtered.png)
+
+- **Pre-filtering is the same engine, and the `mongod` hop is measurable.** `nomongot` tracks
+  MongoDB's recall (they are the same Lucene), but serves it faster because nothing coordinates or
+  re-fetches: at effort 40 and equal recall, `nomongot` did **~1.3x** MongoDB's QPS (5% far: 1,112
+  vs 866; 2% far: 1,615 vs 1,246). That gap is the per-query cost of `mongod -> mongot -> mongod`,
+  isolated. Atlas Search Nodes are a different build; this only sizes the hop, not Atlas.
+- **Automatic streaming keeps the recall.** `stream: "auto"` matched classic recall to the
+  fourth decimal at every point, because the per-segment router sends a disconnected or underfilled
+  filtered walk back to classic ANN - which is exactly the far-region case. Streaming neither helped
+  nor hurt recall here, at comparable QPS.
+- **Forcing the finite stream is where it breaks.** Forcing `stream: true, limit: k` (the finite
+  candidate pool, *without* the per-segment fallback) collapses on these far filters, the same
+  pathology as pgvector's non-exact iterative scan:
+
+  | filter matches | forced-finite recall@10, effort 10 / 40 |
+  |---|---:|
+  | 10% | 0.234 / 0.866 |
+  | 5% | 0.201 / 0.788 |
+  | 2% | 0.198 / 0.916 |
+
+  The finite walk explores out from the query and exhausts its pool before reaching the far cluster,
+  and unlike classic it does not fall back to an exact per-segment scan. The safety nets that hold
+  recall up (classic's exact fallback, `auto`'s per-segment fallback) fire precisely because the
+  pre-filter is cheap to materialize at this scale. Streaming is designed for the opposite regime -
+  a single ~5 GB segment where materializing the filter alone costs
+  [over 500 ms](https://github.com/beardsandbeers/nomongo-t/blob/main/docs/streaming-filtered-hnsw-design.md) -
+  which 20-100k docs never reach; the router correctly stays on classic, so streaming's latency win
+  has nothing to recover here.
+
+Caveats specific to this engine: it is an **unofficial 0.x fork**, **built from source for native
+arm64** (the published image is amd64-only; emulation would void the latency numbers), reached over
+**direct gRPC** rather than the `$vectorSearch` path a real MongoDB deployment uses, and it is **not
+a general database**, so it has no operational workload and skips the `contention` track.
+
+Reproduce (after building the image, see [docker/nomongot/](docker/nomongot/README.md)):
+`python benchmark.py filtered --engines pgvector,atlas,nomongot,nomongot-stream --label-mode cluster --query-placement far --query-source synthetic --labels label_10p,label_5p,label_2p --clients 0 --docs 20000`.
+
 ### Churn
 
 | | pgvector | MongoDB |
@@ -360,6 +423,7 @@ Churn on the isolated topology:
 | `track` | | `search`, `filtered`, `churn`, `contention`, `all`, or a comma-separated list |
 | `--dataset` | `cohere-100k` | also `cohere-1m`, `openai-50k`, `openai-500k`, `hdf5:<path>`, `random` |
 | `--topology` | `colocated` | `isolated` needs `COMPOSE_PROFILES=isolated` |
+| `--engines` | `pgvector,atlas` | add `nomongot` / `nomongot-stream` for the [optional third engine](docker/nomongot/README.md) |
 | `--docs`, `--queries`, `-k` | all, 1000, 10 | |
 | `--payload-bytes` | 1024 | text returned with every hit |
 | `--clients`, `--duration`, `--repeats` | 8, 10 s, 3 | `--clients 0` = serial only |
@@ -379,14 +443,15 @@ Churn on the isolated topology:
 ```
 benchmark.py            CLI: dataset -> tracks -> results.json + report.md + plots
 bench/datasets.py       VectorDBBench / hdf5 loaders, exact (filtered) ground truth, tie-aware recall
-bench/engines.py        PgVector and AtlasVectorSearch: load, index, search, write, stats, maintenance, OLTP
+bench/engines.py        PgVector, AtlasVectorSearch (+ optional NoMongoT): load, index, search, write, stats, maintenance, OLTP
 bench/runner.py         serial measurement, settle, multi-process fleets (search / write / probe / OLTP)
 bench/stats.py          Pareto frontier, equal-recall interpolation, spread across repeats
 bench/report.py         markdown tables and plots from results.json
 bench/compare.py        overlays several filtered runs (e.g. one per iterative_scan mode)
 bench/tracks/           search, filtered, churn, contention
 docker/isolated/        mongod / mongot config, replica bootstrap
+docker/nomongot/        optional third engine: native build + credential pull (see its README)
 docs/                   plots referenced by the README and blog posts (docs/lucene/: Lucene diagrams)
-blog-*.md               write-ups: results digested, architecture comparison, Lucene internals
+blog-*.md               write-ups: results digested, architecture comparison, Lucene internals, nomongo-t
 tests/                  unit tests for recall, ground truth, interpolation, churn bookkeeping, settle
 ```
